@@ -2,7 +2,7 @@ import json
 import pytest
 from unittest.mock import MagicMock, patch
 from pathlib import Path
-from xtrek.create_emission_task_sample import create_aggregation_report
+from xtrek.create_emission_task_sample import create_aggregation_report, create_aggregation_set_report
 
 @pytest.fixture
 def mock_config():
@@ -82,6 +82,7 @@ def test_create_aggregation_report_success(mock_config):
         assert uploaded_content is not None
         assert uploaded_content['participantId'] == inn
         assert len(uploaded_content['aggregationUnits']) == 2
+        assert all(unit['unitSerialNumberType'] == 'BOX' for unit in uploaded_content['aggregationUnits'])
         unit = uploaded_content['aggregationUnits'][0]
         assert unit['unitSerialNumber'] == "00046070517911326848" # 20 digits
         assert unit['sntins'][0] == "0104680038240782215pQsAW" # Clean code
@@ -227,3 +228,27 @@ def test_create_aggregation_report_no_report(mock_config):
 
         result = create_aggregation_report(task_uuid)
         assert result is None
+
+
+def test_set_aggregation_keeps_original_payload(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / 'equipmentSetReports'
+    target = tmp_path / 'aggSetTasks'
+    source.mkdir()
+    target.mkdir()
+    set_code = '010464028699989421SET01'
+    component = '010468003824078221UNIT01'
+    report = {'id': 'set-01', 'readyBox': [
+        {'boxNumber': set_code, 'productNumbersFull': [component]},
+    ]}
+    (source / 'set-01.json').write_text(json.dumps(report))
+    config = {'equipment_set_reports': str(source), 'agg_set_tasks': str(target)}
+    with patch('xtrek.create_emission_task_sample.load_config', return_value=config):
+        assert create_aggregation_set_report('set-01', 'chemistry', '9718180660') == 'set-01'
+
+    assert json.loads((target / 'set-01.json').read_text()) == {
+        'participantId': '9718180660',
+        'productionOrderId': 'set-01',
+        'productGroup': 'chemistry',
+        'aggregationUnits': [{'unitSerialNumber': set_code, 'sntins': [component]}],
+    }

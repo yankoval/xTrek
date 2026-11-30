@@ -56,6 +56,7 @@ def test_v2_builds_boxes_before_pallet_in_one_document():
                     "0104630040775895215BBBBB",
                 ],
                 "aggregationType": "AGGREGATION",
+                "unitSerialNumberType": "BOX",
                 "unitSerialNumber": "00046070517921585730",
             },
             {
@@ -64,6 +65,7 @@ def test_v2_builds_boxes_before_pallet_in_one_document():
                     "0104630040775895215DDDDD",
                 ],
                 "aggregationType": "AGGREGATION",
+                "unitSerialNumberType": "BOX",
                 "unitSerialNumber": "00046070517921585747",
             },
             {
@@ -72,6 +74,7 @@ def test_v2_builds_boxes_before_pallet_in_one_document():
                     "00046070517921585747",
                 ],
                 "aggregationType": "AGGREGATION",
+                "unitSerialNumberType": "BOX",
                 "unitSerialNumber": "00046070517921585754",
             },
         ],
