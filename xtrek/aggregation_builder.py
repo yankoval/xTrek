@@ -322,6 +322,7 @@ def build_aggregation_report(
                 AggregationUnit(
                     unitSerialNumber=box.sscc,
                     aggregationType="AGGREGATION",
+                    unitSerialNumberType="BOX",
                     sntins=list(box.product_codes),
                 )
             )
@@ -332,6 +333,7 @@ def build_aggregation_report(
                 AggregationUnit(
                     unitSerialNumber=pallet.sscc,
                     aggregationType="AGGREGATION",
+                    unitSerialNumberType="BOX",
                     sntins=[box.sscc for box in pallet.boxes],
                 )
             )

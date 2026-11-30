@@ -119,6 +119,7 @@ class AggregationUnit(SUZBase):
     aggregationType: Optional[str] = "AGGREGATION"
     unitSerialNumber: str = ""
     unitSerialNumberList: Optional[List[str]] = None # Для вложенных коробов
+    unitSerialNumberType: Optional[str] = None
 
 @dataclass
 class AggregationReport(SUZBase):
