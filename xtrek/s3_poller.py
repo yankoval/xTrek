@@ -33,7 +33,7 @@ ROUTED_PREFIXES = {
         "equipment-reports-disaggregation/", "disaggregationTasks/",
         "disaggregationReceipts/", "equipment-reports-reaggregation-removing/",
         "reaggregationTasks/", "reaggregationReceipts/", "productionOrders/",
-        "aggReceipts/", "cisInformationChangeTasks/",
+        "aggReceipts/", "cisInformationChangeRequests/", "cisInformationChangeTasks/",
         "cisInformationChangeReceipts/", "aggSetReceipts/",
     ),
 }

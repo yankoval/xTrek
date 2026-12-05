@@ -87,6 +87,25 @@ def test_tasks_module_is_available_from_package_and_legacy_entrypoint(monkeypatc
     assert legacy_tasks is package_tasks
 
 
+@pytest.mark.parametrize("outcome", ["CHECKED_OK", "CHECKED_NOT_OK", "manual_review"])
+def test_cis_manifest_router_and_discovery(monkeypatch, outcome):
+    from xtrek.s3_poller import configured_routes
+    tasks = import_tasks(monkeypatch)
+    tasks.config["event_key_prefix"] = "run/"
+    key = "run/cisInformationChangeRequests/request-1.json"
+    assert "run/cisInformationChangeRequests/" in configured_routes("input", "internal-bucket", "run/")["internal-bucket"]
+    seq = MagicMock()
+    seq.advance.return_value = outcome
+    monkeypatch.setattr(tasks, "CisSequence", lambda config: seq)
+    result = tasks.process_s3_event.apply(args=[{"bucket": "internal-bucket", "key": key}])
+    seq.advance.assert_called_once_with("s3://internal-bucket/" + key)
+    assert result.successful() == (outcome == "CHECKED_OK")
+    if outcome == "CHECKED_NOT_OK":
+        assert isinstance(result.result, tasks.CisInformationChangeRejected)
+    elif outcome == "manual_review":
+        assert isinstance(result.result, tasks.ReconciliationRequired)
+
+
 def test_celery_queue_name_can_be_isolated_by_environment(monkeypatch):
     monkeypatch.setenv("YMQ_QUEUE_NAME", "queue_xtrek_aggregate_test")
 

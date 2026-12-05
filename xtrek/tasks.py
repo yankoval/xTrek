@@ -8,6 +8,7 @@ from celery.exceptions import Reject, Retry
 from celery.signals import task_postrun, task_prerun, worker_ready
 from kombu import Queue
 from xtrek import max_queue_pilot as max_pilot
+from xtrek.cis_sequence import REQUESTS as CIS_REQUESTS, SEQUENCE_TASK_ID, Sequence as CisSequence
 from urllib.parse import quote, urlparse
 
 # 1. Импорт вашей бизнес-логики
@@ -386,7 +387,17 @@ class CisInformationChangeRejected(TerminalBusinessError):
 
 def logic_send_cis_information_change(full_key):
     task_id = full_key.rsplit("/", 1)[-1].removesuffix(".json")
-    result = sign_and_send_cis_information_change(task_id, PRODUCT_GROUP, signing_dir, 120)
+    sequence_task = SEQUENCE_TASK_ID.fullmatch(task_id)
+    if sequence_task and not config.get("operation_state_path"):
+        raise RuntimeError("CIS sequences require operation_state_path on every sender")
+    try:
+        if sequence_task and not CisSequence(config).ready_to_send(task_id):
+            return "CIS document no longer pending"
+        result = sign_and_send_cis_information_change(task_id, PRODUCT_GROUP, signing_dir, 120)
+    except (ReconciliationRequired, OperationConflict):
+        if sequence_task:
+            CisSequence(config).hold_send(task_id)
+        raise
     if _is_failed_send_result(result):
         raise RuntimeError(f"CIS_INFORMATION_CHANGE send failed for {task_id}")
     return result
@@ -1296,6 +1307,13 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
         elif bucket == INTERNAL_BUCKET and key.startswith("aggReceipts/"):
             result = logic_update_agg(full_key)
             print(f"[OK] {result}")
+        elif bucket == INTERNAL_BUCKET and key.startswith(CIS_REQUESTS + "/"):
+            result = CisSequence(config).advance(f"s3://{full_key}")
+            if result == "CHECKED_NOT_OK":
+                raise CisInformationChangeRejected("CIS sequence stopped after a rejected document")
+            if result != "CHECKED_OK":
+                raise ReconciliationRequired("CIS sequence requires manual review")
+            return result
         elif bucket == INTERNAL_BUCKET and key.startswith("cisInformationChangeTasks/"):
             result = logic_send_cis_information_change(full_key)
         elif bucket == INTERNAL_BUCKET and key.startswith("cisInformationChangeReceipts/"):

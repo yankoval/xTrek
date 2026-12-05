@@ -24,6 +24,7 @@
 - `introduceReceipts/`: Квитанции о документах ввода в оборот.
 - `aggSetReceipts/`: Квитанции о документах агрегации наборов.
 - `aggReceipts/`: Квитанции о документах агрегации.
+- `cisInformationChangeRequests/`: [Последовательные заявки на корректировку дат](CIS_INFORMATION_CHANGE.md); следующий документ разрешается только после `CHECKED_OK` предыдущего.
 - `cisInformationChangeTasks/`: Задания на корректировку дат для подписания и отправки.
 - `cisInformationChangeReceipts/`: Квитанции для проверки статуса корректировки дат до `CHECKED_OK`.
 
