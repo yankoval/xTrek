@@ -203,6 +203,13 @@ def test_reusing_request_id_cannot_publish_changed_plan(cfg):
         seq.publish(changed)
 
 
+def test_bot_cyrillic_report_identifier_is_not_a_storage_path(cfg):
+    p = plan(report="T-Партия-" + "А" * 170)
+    seq = Sequence(cfg)
+    pending(cfg, seq.publish(p))
+    assert seq.status(p["requestId"])["reportId"] == p["reportId"]
+
+
 def test_racing_redeliveries_cannot_skip_a_step_or_complete_early(cfg):
     p = plan()
     path = Sequence(cfg).publish(p)

@@ -17,6 +17,7 @@ from .terminal_feedback import WorkflowPending
 REQUESTS = "cisInformationChangeRequests"
 STATE = "cisInformationChangeState"
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}")
+_REPORT_ID = re.compile(r"[A-Za-zА-Яа-яЁё0-9_.-]{3,180}")
 SEQUENCE_TASK_ID = re.compile(rf"seq-({_ID.pattern})-([1-9][0-9]*)")
 
 
@@ -33,8 +34,8 @@ def _validate(plan):
         "version", "requestId", "reportId", "participantInn", "documents"
     } or type(plan["version"]) is not int or plan["version"] != 1:
         raise ValueError("Invalid CIS request schema")
-    for key in ("requestId", "reportId"):
-        if not isinstance(plan[key], str) or not _ID.fullmatch(plan[key]):
+    for key, pattern in (("requestId", _ID), ("reportId", _REPORT_ID)):
+        if not isinstance(plan[key], str) or not pattern.fullmatch(plan[key]):
             raise ValueError("Invalid " + key)
     if not isinstance(plan["participantInn"], str):
         raise ValueError("participantInn must be a string")
