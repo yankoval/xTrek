@@ -8,11 +8,26 @@ from urllib.parse import urlparse, urlencode
 import shutil
 import hashlib
 import tempfile
+from contextlib import closing, contextmanager
+import sqlite3
 from botocore.exceptions import ClientError
 from botocore.config import Config
 from .token_runtime import current_runtime, checkpoint
 
 logger = logging.getLogger(__name__)
+
+
+def save_report_progress(storage, path, value, config):
+    """Serialize readiness and completion across receipt handlers for this report."""
+    with storage.report_check_lock(path, config):
+        current = storage.get_tags(path).get('check')
+        if current == 'finished' or current == value:
+            return current
+        storage.set_tags(path, {'check': value})
+        if storage.get_tags(path).get('check') != value:
+            raise RuntimeError(f"Report check={value} was not saved for {path}")
+        return value
+
 
 class BaseStorage:
     def list_files(self, path, pattern):
@@ -45,6 +60,14 @@ class BaseStorage:
         pass
 
 class LocalStorage(BaseStorage):
+    @contextmanager
+    def report_check_lock(self, path, config):
+        # A separate SQLite file per report gives local processes an OS-backed
+        # lock on Windows and POSIX, released even when the process exits.
+        with closing(sqlite3.connect(str(path) + '.check-lock')) as lock:
+            lock.execute('BEGIN IMMEDIATE')
+            yield
+
     def read_lock_object(self, path):
         try:
             text = Path(path).read_text(encoding='utf-8')
@@ -209,6 +232,21 @@ class LocalStorage(BaseStorage):
         return path
 
 class S3Storage(BaseStorage):
+    @contextmanager
+    def report_check_lock(self, path, config):
+        from .operation_state import OperationState
+
+        root = config.get('operation_state_path')
+        if not root or not root.startswith('s3://'):
+            bucket, _ = self._parse_s3_url(path)
+            root = f's3://{bucket}/.xtrek-state'
+        guard = OperationState(self, root, 'report-check-tag', path)
+        guard.acquire()
+        try:
+            yield
+        finally:
+            guard.release_safe()
+
     def upload_once(self, local_path, remote_path):
         from .operation_state import OperationConflict
         bucket, key = self._parse_s3_url(remote_path)

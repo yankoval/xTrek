@@ -15,7 +15,7 @@ from urllib.parse import quote, urlparse
 from xtrek.config_loader import load_config
 from xtrek.sign import DocumentSigner
 from xtrek.tokens import TokenProcessor
-from xtrek.storage import get_storage
+from xtrek.storage import get_storage, save_report_progress
 from xtrek.create_emission_task_sample import (
     process_incoming_task, 
     create_equipment_aggregation_task, 
@@ -672,7 +672,7 @@ def logic_utilisationReceipt(full_key):
 def _finish_direct_production_order(production_order_id):
     """Persist completion before acknowledging the route; tag failures must retry."""
     path = config['production_orders_path'].rstrip('/') + '/' + production_order_id + '.json'
-    get_storage(path, config.get('s3_config')).set_tags(path, {'check': 'finished'})
+    save_report_progress(get_storage(path, config.get('s3_config')), path, 'finished', config)
 
 
 def logic_update_introduce(full_key):
@@ -1119,8 +1119,10 @@ def logic_update_agg(full_key):
     result = _require_checked_aggregation_status(result, production_order_id, "aggregation")
     # Выполняем проверку отчета и установку тега check
     print(f"[+++] Агрегация для {production_order_id} успешна. Проверка отчета...")
-    check_aggregation_report(production_order_id)
-    return f"aggregation status for {production_order_id} is CHECKED_OK, report checked and tagged"
+    checked = check_aggregation_report(production_order_id, final=True)
+    if not isinstance(checked, dict) or not checked.get('finished'):
+        raise WorkflowPending(f"Waiting for confirmed check=finished for {production_order_id}")
+    return f"aggregation status for {production_order_id} is CHECKED_OK, confirmed check=finished"
 
 # --- ГЛАВНЫЙ ВОРКЕР (РОУТЕР) ---
 #@app.task(name='tasks.process_s3_event', bind=True)
@@ -1128,9 +1130,9 @@ def logic_update_agg(full_key):
 # mutations have separate durable guards, so a route may safely resume halfway.
 for _route_name in tuple(name for name in globals() if name.startswith('logic_')):
     globals()[_route_name] = guarded('route-' + _route_name, cache_none=True,
-                                     # Only final aggregation evidence can skip
-                                     # initial report validation on a replay.
-                                     recheck_complete=_route_name == 'logic_start_equipment_reports',
+                                     # Old final receipt guards may predate tag verification.
+                                     recheck_complete=_route_name in ('logic_start_equipment_reports',
+                                                                      'logic_update_agg'),
                                      config_loader=lambda name: config)(globals()[_route_name])
 
 def _retry_terminal_persistence(task, data, category, facts=None):

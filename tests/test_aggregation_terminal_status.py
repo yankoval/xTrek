@@ -117,6 +117,7 @@ def test_checked_ok_preserves_existing_downstream_flow(router, route, monkeypatc
     response = {"status": "CHECKED_OK", "number": "original-document"}
     update, downstream = install_response(monkeypatch, tasks, route,
                                           [response] if as_list else response)
+    downstream["check_aggregation_report"].return_value = {"finished": ["confirmed"]}
     retry = MagicMock(side_effect=AssertionError("successful status must not retry"))
     monkeypatch.setattr(task, "retry", retry)
     result = run(task, route)
@@ -124,7 +125,7 @@ def test_checked_ok_preserves_existing_downstream_flow(router, route, monkeypatc
     update.assert_called_once_with("existing", "chemistry")
     retry.assert_not_called()
     if route[0] == "aggReceipts":
-        downstream["check_aggregation_report"].assert_called_once_with("existing")
+        downstream["check_aggregation_report"].assert_called_once_with("existing", final=True)
         downstream["sign_and_send_aggregation"].assert_not_called()
     else:
         downstream["create_aggregation_report"].assert_called_once_with("existing")
@@ -152,3 +153,16 @@ def test_failed_published_receipt_event_is_durable_and_not_republished(tmp_path)
     assert reopened.db.execute("SELECT state FROM s3_outbox").fetchone()[0] == "published"
     assert reopened.db.execute("SELECT state FROM task_attempts").fetchone()[0] == "failed"
     reopened.close()
+
+
+@pytest.mark.parametrize("outcome", [None, {"api_error": ["unavailable"]}, {"waitingstatus": ["pending"]}])
+def test_accepted_transport_receipt_needs_confirmed_finish(router, monkeypatch, outcome):
+    tasks, task, _ = router
+    route = ("aggReceipts", "update_aggregation_status")
+    _, downstream = install_response(monkeypatch, tasks, route, {"status": "CHECKED_OK"})
+    downstream["check_aggregation_report"].return_value = outcome
+    retry = MagicMock(side_effect=RuntimeError("retry scheduled"))
+    monkeypatch.setattr(task, "retry", retry)
+    assert not run(task, route).successful()
+    retry.assert_called_once()
+    downstream["sign_and_send_aggregation"].assert_not_called()
