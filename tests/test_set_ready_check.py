@@ -28,6 +28,9 @@ def test_set_ready_check_success(mock_resources):
         storage_util = MagicMock()
         storage_intro = MagicMock()
         storage_rep = MagicMock()
+        tags = {}
+        storage_rep.get_tags.side_effect = lambda _: tags.copy()
+        storage_rep.set_tags.side_effect = lambda _, values: tags.update(values)
 
         def side_effect(p, *args, **kwargs):
             if 'production_orders' in p: return storage_prod

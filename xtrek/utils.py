@@ -6,7 +6,7 @@ import tempfile
 from typing import List, Dict, Any, Optional, Set
 from collections import Counter, defaultdict
 
-from .storage import get_storage
+from .storage import get_storage, save_report_progress
 from .trueapi import HonestSignAPI
 from .nkapi import NK
 from .tokens import TokenProcessor
@@ -117,10 +117,14 @@ class AggregationAnalyzer:
         return results
 
     def check_report(self, path: str, s3_config: Optional[Dict] = None,
-                     *, strict_prerequisites=False) -> Optional[Dict[str, List[str]]]:
+                     *, strict_prerequisites=False, final=False) -> Optional[Dict[str, List[str]]]:
         """Проверяет один отчет об агрегации и устанавливает тег check."""
         errors = defaultdict(list)
         storage = get_storage(path, s3_config or self.config.get('s3_config'))
+
+        # A redelivered accepted receipt may outlive the original CIS statuses.
+        if final and storage.get_tags(path).get('check') == 'finished':
+            return {'finished': ['Confirmed stored check=finished']}
 
         try:
             content = storage.read_text(path)
@@ -318,10 +322,15 @@ class AggregationAnalyzer:
         if result:
             tag_value = "-".join(sorted(result.keys()))
 
+        if final and tag_value != 'finished':
+            return result
         try:
-            storage.set_tags(path, {'check': tag_value})
+            if tag_value == 'finished':
+                save_report_progress(storage, path, tag_value, self.config)
+            else:
+                storage.set_tags(path, {'check': tag_value})
         except Exception as e:
-            if strict_prerequisites:
+            if strict_prerequisites or final or tag_value == 'finished':
                 raise EquipmentReportResourceError("Equipment report check tag not saved") from e
             logger.error(f"Не удалось установить тег check для {path}: {e}")
 
@@ -787,11 +796,14 @@ def _ensure_aggregate_operation_api(
 
     return resolved_path, HonestSignAPI(token=token, host=config.get("true_api_host")), config
 
-def check_aggregation_report(path: str, api: Optional[HonestSignAPI] = None, nk: Optional[NK] = None, config: Optional[Dict] = None) -> Optional[Dict[str, List[str]]]:
+def check_aggregation_report(
+    path: str, api: Optional[HonestSignAPI] = None, nk: Optional[NK] = None,
+    config: Optional[Dict] = None, *, final: bool = False,
+) -> Optional[Dict[str, List[str]]]:
     """Функция для проверки одного отчета об агрегации."""
     resolved_path, api, nk, config = _ensure_resources(path, api, nk, config)
     analyzer = AggregationAnalyzer(api, nk, config)
-    return analyzer.check_report(resolved_path)
+    return analyzer.check_report(resolved_path, final=final)
 
 
 def check_disaggregation_report(
@@ -1005,9 +1017,9 @@ def set_ready_check(path: str, api: Optional[HonestSignAPI] = None, nk: Optional
 
     # Успех
     try:
-        storage_rep.set_tags(resolved_path, {'check': 'setReady'})
-        logger.info(f"Успешная проверка готовности для {production_order_id}. Тег check установлен в setReady")
-        return "setReady"
+        saved = save_report_progress(storage_rep, resolved_path, 'setReady', config)
+        logger.info("Проверка готовности %s завершена, сохранённый тег check=%s", production_order_id, saved)
+        return saved
     except Exception as e:
         logger.error(f"Не удалось установить тег check для {resolved_path}: {e}")
         return None

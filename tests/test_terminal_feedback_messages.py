@@ -341,6 +341,7 @@ def test_strict_repeat_precheck_never_marks_new_report_finished(tmp_path, monkey
     result, api, path = analyze(tmp_path, states=('INTRODUCED',))
     monkeypatch.setattr('xtrek.equipment_progress.has_report_progress', lambda *args: False)
     store = MagicMock(); store.read_text.return_value = path.read_text()
+    store.get_tags.side_effect = [{}, {'check': 'finished'}]
     monkeypatch.setattr('xtrek.utils.get_storage', lambda *a: store)
     nk = MagicMock(); nk.product_info.return_value = {'isSet':True}
     checked = AggregationAnalyzer(api, nk).check_report(str(path), strict_prerequisites=True)

@@ -1016,6 +1016,7 @@ def test_direct_codes_and_status_reuse_common_commands(monkeypatch):
     monkeypatch.setattr(tasks, 'update_introduce_status', lambda *_: {'status':'CHECKED_OK', 'productionOrderId':'T-direct-test'})
     tasks.config['production_orders_path'] = 's3://test/productionOrders'
     store = MagicMock()
+    store.get_tags.side_effect = [{}, {'check': 'finished'}]
     monkeypatch.setattr(tasks, 'get_storage', lambda *_: store)
     assert 'completed' in tasks.logic_update_introduce('test/introduceReceipts/order.json')
     store.set_tags.assert_called_once_with('s3://test/productionOrders/T-direct-test.json', {'check': 'finished'})
