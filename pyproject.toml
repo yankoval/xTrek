@@ -58,6 +58,7 @@ include = ["xtrek*", "amica*"]
 [tool.setuptools.package-data]
 xtrek = [
     "*.json",
+    "solmark_job.xml",
     "my_orgs/*.json",
     "reports/templates/html/*.jinja",
     "reports/templates/markdown/*.jinja",

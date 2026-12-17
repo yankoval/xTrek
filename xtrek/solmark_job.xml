@@ -1,0 +1,86 @@
+<VariableExpression FullName="Amica.Vdp.Common.Element.VdpExpression">
+  <DisplayType>Text</DisplayType>
+  <Mirror>None</Mirror>
+  <Rect X="0.23622047" Y="0" Width="0.66929134" Height="0.7874016" />
+  <IsDisplayBorder>false</IsDisplayBorder>
+  <IsReverseColor>false</IsReverseColor>
+  <Text>
+    <Content />
+    <ForeColor A="255" R="0" G="0" B="0" />
+    <TextFont>
+      <Name>Arial</Name>
+      <Size>7</Size>
+      <Style>Bold</Style>
+    </TextFont>
+    <Alignment_H>Left</Alignment_H>
+    <Alignment_V>Center</Alignment_V>
+    <FontScale>1</FontScale>
+    <IsConvertNumberToWord>false</IsConvertNumberToWord>
+    <GapSpaceNum>0</GapSpaceNum>
+    <CharacterInterval>0</CharacterInterval>
+    <LineSpace>0</LineSpace>
+  </Text>
+  <ExpressionProperty>
+    <Tag>JOB</Tag>
+    <VariableSet Elements="1">
+      <Variable FullName="Amica.Vdp.Common.Element.VariableDeclare">
+        <Value>C1</Value>
+        <VarField FullName="Amica.Vdp.Common.Element.DataField">
+          <FieldType>FT_DataField</FieldType>
+          <FullName>&lt;&lt;C1&gt;&gt;</FullName>
+          <FieldName>C1</FieldName>
+          <FieldIndex>0</FieldIndex>
+          <StartPos>0</StartPos>
+          <StopPos>0</StopPos>
+          <Length>0</Length>
+          <ApplyMask>false</ApplyMask>
+        </VarField>
+      </Variable>
+    </VariableSet>
+    <ExpressionSet Elements="1">
+      <Expression FullName="Amica.Vdp.Common.Element.Equal">
+        <UserDeclare FullName="Amica.Vdp.Common.Element.VariableDeclare">
+          <Value>C1</Value>
+          <VarField FullName="Amica.Vdp.Common.Element.DataField">
+            <FieldType>FT_DataField</FieldType>
+            <FullName>&lt;&lt;C1&gt;&gt;</FullName>
+            <FieldName>C1</FieldName>
+            <FieldIndex>0</FieldIndex>
+            <StartPos>0</StartPos>
+            <StopPos>0</StopPos>
+            <Length>0</Length>
+            <ApplyMask>false</ApplyMask>
+          </VarField>
+        </UserDeclare>
+        <Symbol>==</Symbol>
+        <Operand FullName="Amica.Vdp.Common.Element.ConstDeclare">
+          <Const>DO_NOT_PRINT__STOP!_</Const>
+        </Operand>
+        <Result FullName="Amica.Vdp.Common.Element.ConstDeclare">
+          <Const>СВОДКА
+НЕТ ДАННЫХ</Const>
+        </Result>
+      </Expression>
+    </ExpressionSet>
+  </ExpressionProperty>
+  <Line>
+    <LineColor C="0" M="0" Y="0" K="100" />
+    <LineWidth>0.25</LineWidth>
+    <LineStyle>Solid</LineStyle>
+  </Line>
+  <ZOrder>2</ZOrder>
+  <Alias>JOB</Alias>
+  <RotateAngle>0</RotateAngle>
+  <Visible>true</Visible>
+  <IsAutoSize>false</IsAutoSize>
+  <IsAutoWrap>false</IsAutoWrap>
+  <IsAutoScale>false</IsAutoScale>
+  <IsTransparent>false</IsTransparent>
+  <IsKeyElement>false</IsKeyElement>
+  <IsValueElement>false</IsValueElement>
+  <IsFilled>true</IsFilled>
+  <Overprint>false</Overprint>
+  <InPage>false</InPage>
+  <Density>100</Density>
+  <RecordOrder>0</RecordOrder>
+</VariableExpression>

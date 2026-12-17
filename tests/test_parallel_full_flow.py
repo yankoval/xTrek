@@ -31,6 +31,7 @@ def prepare(root, count):
         keys.append(key)
     for name in ['32x32_20x20.VDF', 'amica.json', 'mapping-empty.json']:
         storage.write_text(config['prn_templates'] + '/' + name, '{}')
+    storage.write_text("s3://print/config/prnsrv.json", json.dumps({"footer": 0, "header": 0}))
     APIJournal(root)
     return config, storage, keys
 

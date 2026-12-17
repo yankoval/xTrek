@@ -31,6 +31,10 @@ class FakeStorage:
     def exists(self, path):
         return True
 
+    def read_text(self, path):
+        assert path == "s3://print/config/prnsrv.json"
+        return '{"footer":0,"header":0}'
+
     def download(self, remote_path, local_path):
         local = Path(local_path)
         local.parent.mkdir(parents=True, exist_ok=True)
