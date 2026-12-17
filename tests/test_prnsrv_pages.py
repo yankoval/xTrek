@@ -163,3 +163,12 @@ def test_next_job_rereads_s3_config_without_restart(monkeypatch):
     assert storage.get_bytes(BUCKET, f"printer-tasks/{UUID}.csv") == CSV
     assert storage.get_bytes(BUCKET, f"printer-tasks/{uid}.csv") == CSV + FOOTER.encode() + b"\r\n"
     assert [call["count"] for call in alloc.calls] == [2, 2]
+
+
+def test_supervisor_snapshot_used_without_second_read(monkeypatch):
+    fn, storage, alloc, key, _ = make_local_function(monkeypatch)
+    storage.objects[BUCKET, CONFIG_KEY] = b'{"footer":1,"header":1}'
+    fn._pages = JobPages(footer=False, header=False)
+    assert fn.process_object(bucket=BUCKET, key=key)["result"] == "GENERATED"
+    csv = storage.get_bytes(BUCKET, f"printer-tasks/{UUID}.csv")
+    assert len(alloc.calls) == 1 and len(csv.splitlines()) == 3

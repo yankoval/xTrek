@@ -1,9 +1,8 @@
 """Local xTrek reuse of the existing PrnsrvFunction business adapter.
 
 Source: cf-aggregate-ingress-pr12/prnsrv-generator/app.py at
-50b8264cf107fe6b53f530338ce5e939527db3a2. Only local integration subclasses
-are added elsewhere; CSV/VDF, templates, mapping, and immutable S3 semantics
-remain owned by this upstream adapter and pinned prnsrv package.
+50b8264cf107fe6b53f530338ce5e939527db3a2. The local adapter adds optional job pages before the pinned
+prnsrv renderer computes the CSV checksum and VDF page range.
 """
 
 from __future__ import annotations
@@ -84,11 +83,13 @@ class PrnsrvFunction:
         storage: S3Storage,
         settings: Settings,
         allocator: Any | None = None,
+        pages: JobPages | None = None,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
         self.storage = storage
         self.settings = settings
         self._allocator = allocator
+        self._pages = pages
         self.now = now
 
     def _allocator_client(self) -> Any:
@@ -292,7 +293,7 @@ class PrnsrvFunction:
         template_name = resolve_template_name(source)
         template_bytes = self._load_template(bucket, template_name)
         # Snapshot once per new job so the VDF and CSV always agree.
-        pages = JobPages.from_config(
+        pages = self._pages or JobPages.from_config(
             self.storage.get_json_optional(self.settings.templates_bucket or bucket, CONFIG_KEY)
         )
         template_bytes = prepare_job_template(

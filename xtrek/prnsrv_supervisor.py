@@ -232,6 +232,12 @@ class Supervisor:
                 self.save()
                 self.evidence.event('SKIPPED', uuid=uid)
                 return
+            try:
+                pages = self.read(self.adapter.read_job_pages, 'GET_JOB_PAGES', uid)
+            except ValueError as error:
+                # A bad shared setting must not permanently quarantine every new order.
+                self.evidence.error(error, 'INVALID_JOB_PAGES', uid)
+                raise ReadUnavailable('Invalid job pages configuration') from error
             self.read(lambda deadline: self.adapter.check_history(uid, source_hash, inn, deadline),
                       'GET_HISTORY', uid)
         except ReadUnavailable:
@@ -257,7 +263,7 @@ class Supervisor:
         self.save()
         self.evidence.update('PROCESSING', current_uuid=uid, last_progress=self.clock())
         try:
-            self.adapter.generate(key, uid, source_hash)
+            self.adapter.generate(key, uid, source_hash, pages)
             self.evidence.update('STAGING', last_progress=self.clock())
             receipt = self.adapter.stage(uid)
         except FatalSupervisorError:
@@ -359,6 +365,11 @@ class ProductionAdapter:
             raise ReadTimeoutError(endpoint_url='object_storage')
         return self.storage.get_json(BUCKET,key)
 
+    def read_job_pages(self, deadline):
+        from .prnsrv_generator_runtime.job_pages import CONFIG_KEY, JobPages
+        bucket = self.runtime.get('prnsrv_templates_bucket') or BUCKET
+        return JobPages.from_config(self.storage.get_json_optional(bucket, CONFIG_KEY))
+
     def describe(self, source):
         from prnsrv import canonical_source_hash, classify_count
         inn = str((source.get('PasportData')or{}).get('Manufacturer_inn')or'')
@@ -383,14 +394,14 @@ class ProductionAdapter:
         if self.db.execute('SELECT 1 FROM allocations WHERE request_id=?',(request,)).fetchone():
             raise ValueError('Existing allocation requires reconciliation')
 
-    def generate(self, key, uid, source_hash):
+    def generate(self, key, uid, source_hash, pages):
         from .prnsrv_local_runtime import process_local_prnsrv_s3_event
         cfg = copy.deepcopy(self.runtime)
         cfg['prnsrv_local_generator_enabled'] = True
         cfg['prnsrv_local_allocator_by_inn'] = {i:dict(self.route)for i in ALLOWED_INNS}
         cfg['prnsrv_local_history_eligible'] = {uid:source_hash}
         result = process_local_prnsrv_s3_event(bucket=BUCKET,key=key,runtime_config=cfg,
-                                              event_id='temporary-prnsrv-'+uid)
+                                              event_id='temporary-prnsrv-'+uid, pages=pages)
         if result.get('result') != 'GENERATED':
             raise ValueError('Generator result requires reconciliation')
 

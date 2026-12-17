@@ -43,7 +43,8 @@ class Adapter:
         return hashlib.sha256(json.dumps(source).encode()).hexdigest(),'7733154124',source['count']
     def check_history(self, uid, source_hash, inn, deadline):
         if uid in self.allocations:raise ValueError('Prior allocation')
-    def generate(self,key,uid,source_hash):
+    def read_job_pages(self,deadline):return None
+    def generate(self,key,uid,source_hash,pages):
         self.generated.append(uid);self.allocations[uid]=self.allocations.get(uid,0)+1
         if self.after_allocate:raise self.after_allocate
     def stage(self,uid):self.staged.append(uid);return 'receipt/'+uid
@@ -229,3 +230,22 @@ def test_service_has_bounded_restart_and_fatal_prevention():
                   '-m xtrek.prnsrv_supervisor'):
         assert field in body
     assert '[Install]'not in body
+
+
+@pytest.mark.parametrize('failure', [error(503), ValueError('bad switches')])
+def test_shared_config_recovers_before_admission(tmp_path, failure):
+    from xtrek.prnsrv_generator_runtime.job_pages import JobPages
+    state(tmp_path)
+    adapter = Adapter()
+    adapter.add()
+    s = supervisor(tmp_path, adapter)
+    adapter.read_job_pages = Mock(side_effect=failure)
+    adapter.generate = Mock(wraps=adapter.generate)
+    s.cycle()
+    assert s.state['jobs'] == {} and s.evidence.value['phase'] == 'DEGRADED'
+    assert not adapter.allocations and not adapter.generated
+    resolved = JobPages(footer=False, header=True)
+    adapter.read_job_pages = Mock(return_value=resolved)
+    s.cycle()
+    assert adapter.generate.call_args.args[-1] is resolved
+    assert adapter.allocations == {UID: 1} and adapter.staged == [UID]
