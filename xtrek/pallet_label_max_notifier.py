@@ -68,6 +68,15 @@ class DeliveryLedger:
                 report_id TEXT, sscc TEXT, chat_id TEXT, message_ids TEXT NOT NULL,
                 PRIMARY KEY(report_id,sscc,chat_id))''')
 
+    def report_chat(self, report_id):
+        """A changed rule must never turn a retry into a new cross-chat POST."""
+        with sqlite3.connect(self.path) as db:
+            rooms = db.execute('SELECT DISTINCT chat_id FROM deliveries WHERE report_id=?',
+                               (report_id,)).fetchall()
+        if len(rooms) > 1:
+            raise DeliveryConflict('Conflicting pallet recipients for the same report')
+        return rooms[0][0] if rooms else None
+
     def check_history_conflict(self, report_id, sscc, chat_id):
         with sqlite3.connect(self.path) as db:
             if db.execute('SELECT 1 FROM pallet_history_conflicts WHERE report_id=? AND sscc=? AND chat_id=?',
@@ -105,6 +114,8 @@ class DeliveryLedger:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
     def remember(self, item, chat_id, bot_id):
+        if self.report_chat(item.report_id) not in (None, chat_id):
+            raise DeliveryConflict('Report already assigned to another MAX chat')
         self.check_history_conflict(item.report_id, item.sscc, chat_id)
         row = self.reserve(item, chat_id)
         if (row['source_hash'] not in (item.source_hash, 'legacy-uncertain')

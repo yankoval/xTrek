@@ -11,9 +11,11 @@ from html import escape
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .max_routing import APPROVED_CHATS, LEGACY_CHAT, route_chat
+
 LOG = logging.getLogger(__name__)
 BUCKET = "1bf11148-3595-4a07-a089-d460153b7c7a"
-CHAT = "-72448994566325"
+CHAT = LEGACY_CHAT
 PREFIX = "equipment-tasks/"
 HOST = "storage.yandexcloud.net"
 TTL = 48 * 3600
@@ -101,8 +103,8 @@ def cohort():
     raise PilotInvalid("invalid_cohort")
 
 
-def identity(key):
-    return hashlib.sha256(f"max-pilot-v1\0{BUCKET}\0{key}\0{CHAT}".encode()).hexdigest()
+def identity(key, chat=CHAT):
+    return hashlib.sha256(f"max-pilot-v1\0{BUCKET}\0{key}\0{chat}".encode()).hexdigest()
 
 
 def new_task_times(cutoff, created, ready):
@@ -111,14 +113,17 @@ def new_task_times(cutoff, created, ready):
 
 
 def validate(event, now):
-    if not isinstance(event, dict) or set(event) != {"event_id", "key", "created_at", "ready_at", "url"}:
+    if not isinstance(event, dict) or set(event) - {"chat_id"} != {"event_id", "key", "created_at", "ready_at", "url"}:
         raise PilotInvalid("invalid_event")
+    chat = event.get("chat_id", CHAT)
+    if not isinstance(chat, str) or chat not in APPROVED_CHATS:
+        raise PilotInvalid("invalid_chat")
     key = task_key(event["key"])
     policy = cohort()
     cutoff = policy.not_before
     created, ready = utc(event["created_at"]), utc(event["ready_at"])
     if (not policy.admits_key(key) or not new_task_times(cutoff, created, ready)
-            or ready > now or event["event_id"] != identity(key)):
+            or ready > now or event["event_id"] != identity(key, chat)):
         raise PilotInvalid("outside_cohort")
     if not isinstance(event["url"], str) or len(event["url"]) > 2048 or any(
         ord(c) < 33 or ord(c) == 127 for c in event["url"]
@@ -186,8 +191,11 @@ def prepare(storage, key):
         args.pop("IfMatch")
         args["ResponseContentDisposition"] = "attachment"
         url = storage.generate_presigned_url("get_object", Params=args, ExpiresIn=TTL)
-        event = dict(event_id=identity(key), key=key, created_at=created.isoformat(),
+        chat = route_chat(storage, BUCKET, payload["id"], ready)
+        event = dict(event_id=identity(key, chat), key=key, created_at=created.isoformat(),
                      ready_at=ready.isoformat(), url=url)
+        if chat != CHAT:
+            event["chat_id"] = chat
         validate(event, datetime.now(timezone.utc))
         return event
     except PilotInvalid:
@@ -207,7 +215,7 @@ def send(event, post, token, ca, attempt):
     try:
         response = post(
             "https://platform-api2.max.ru/messages",
-            params={"chat_id": CHAT, "disable_link_preview": "true"},
+            params={"chat_id": event.get("chat_id", CHAT), "disable_link_preview": "true"},
             headers={"Authorization": token},
             json={"text": caption, "format": "html", "notify": True},
             timeout=(4, 15), verify=ca, allow_redirects=False,
@@ -224,7 +232,7 @@ def send(event, post, token, ca, attempt):
         raise PilotRetry("max_missing_mid") from None
     if not isinstance(mid, str) or not re.fullmatch(r"mid\.[A-Za-z0-9_.-]{1,150}", mid):
         raise PilotRetry("max_invalid_mid")
-    LOG.info("max_pilot accepted event=%s task=%s attempt=%d mid=%s latency_ms=%d",
-             event["event_id"], Path(key).stem, attempt, mid,
+    LOG.info("max_pilot accepted event=%s task=%s attempt=%d mid=%s chat=%s latency_ms=%d",
+             event["event_id"], Path(key).stem, attempt, mid, event.get("chat_id", CHAT),
              (datetime.now(timezone.utc) - ready).total_seconds() * 1000)
     return mid
