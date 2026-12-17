@@ -33,6 +33,7 @@ setup(
     package_data={
         'xtrek': [
             '*.json',
+            'solmark_job.xml',
             'my_orgs/*.json',
             'reports/templates/html/*.jinja',
             'reports/templates/markdown/*.jinja',

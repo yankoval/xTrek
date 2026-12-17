@@ -107,7 +107,8 @@ def apply_transformations(value, transformations):
             raise
     return current_value
 
-def generate_amica_vdf(base_template_path, new_csv_path, static_json_path, mapping_json_path, output_vdf_path, filename_mask="{OriginalFileName}"):
+def generate_amica_vdf(base_template_path, new_csv_path, static_json_path, mapping_json_path, output_vdf_path, filename_mask="{OriginalFileName}", *,
+                       csv_source_path=None):
     """Main function to generate VDF by substituting static and dynamic data."""
 
     # 1. Calculate MD5 and row count of the new CSV file
@@ -217,9 +218,7 @@ def generate_amica_vdf(base_template_path, new_csv_path, static_json_path, mappi
     for data_source in root.findall(".//DataSource"):
         source_path_node = data_source.find(".//SourcePath")
         if source_path_node is not None:
-            # We keep the path provided in arguments, but Amica might expect Windows paths.
-            # However, for testing purpose and general use, we use the provided path.
-            source_path_node.text = new_csv_path
+            source_path_node.text = csv_source_path or new_csv_path
 
         md5_node = data_source.find(".//DataMd5")
         if md5_node is not None:

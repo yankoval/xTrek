@@ -4,10 +4,11 @@ import logging
 import argparse
 import tempfile
 from pathlib import Path
-import shutil
 from datetime import datetime, timezone
 
 from .storage import get_storage
+from .prnsrv_generator_runtime.job_pages import FOOTER, HEADER
+from .solmark_pages import load_pages, prepare_pages, validate_output
 from .operation_state import guarded, OperationBusy, OperationConflict, ReconciliationRequired
 from .config_loader import load_config
 from .create_emission_task_sample import _find_production_order_id_by_suz_order_id
@@ -38,6 +39,11 @@ def convert_json_to_raw_csv(input_path, output_path=None):
             logger.warning(f"В файле {input_path} не найдено поле 'codes'.")
             return None
 
+        if not isinstance(codes, list) or any(
+                not isinstance(code, str) or not code.strip() or any(ch in code for ch in "\r\n\t")
+                or code in (FOOTER, HEADER) for code in codes):
+            raise ValueError("Invalid product code record")
+
         # Открываем файл для прямой записи текста
         with open(output_path, 'w', encoding='utf-8', newline='') as f:
             # Записываем заголовок
@@ -61,6 +67,7 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
     """
     lock_path = None
     lock_acquired = False
+    processing = False
     try:
         config = load_config('suz_worker_config')
         s3_config = config.get('s3_config')
@@ -106,47 +113,39 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
         print_status = tags.get('print-status')
         production_order_id = tags.get('productionOrderId')
 
-        if not production_order_id:
-             production_order_id = _find_production_order_id_by_suz_order_id(key)
-
         if print_status == 'processing' and not coordinated:
             logger.info(f"[*] Файл {key} уже в обработке (print-status:processing). Пропуск.")
             return finish(None)
-
-        # Проверка на виртуальность
-        if not ignore_duplicate and production_order_id:
-            try:
-                prod_orders_path = config.get('production_orders_path')
-                if prod_orders_path:
-                    storage_prod = get_storage(prod_orders_path, s3_config)
-                    # Проверяем как с .json так и без
-                    if production_order_id.lower().endswith('.json'):
-                        p_id = production_order_id
-                    else:
-                        p_id = f"{production_order_id}.json"
-
-                    prod_path = f"{prod_orders_path.rstrip('/')}/{p_id}"
-                    logger.debug(f"[*] Проверка виртуальности заказа по пути: {prod_path}")
-
-                    if storage_prod.exists(prod_path):
-                        prod_data = json.loads(storage_prod.read_text(prod_path))
-                        is_virtual = prod_data.get('virtual')
-                        # Обрабатываем и bool и строку
-                        if is_virtual is True or str(is_virtual).lower() == 'true':
-                            logger.info(f"Попытка напечатать коды созданные для виртуального заказа {production_order_id}")
-                            return finish(key)
-                    else:
-                        logger.warning(f"[!] Файл производственного заказа не найден: {prod_path}")
-            except Exception as e:
-                logger.warning(f"Ошибка при проверке виртуальности заказа {production_order_id}: {e}")
 
         if not ignore_duplicate and print_status not in ({None, 'not-printed', 'processing'} if coordinated else {'not-printed'}):
             logger.error(f"Попытка повторной печати. Задание {key} проигнорировано.")
             return finish(key)
 
+        if not production_order_id:
+            production_order_id = _find_production_order_id_by_suz_order_id(key)
+
+        # The same production order provides both the virtual flag and the operator.
+        prod_data = {}
+        prod_orders_path = config.get('production_orders_path')
+        if production_order_id and prod_orders_path:
+            storage_prod = get_storage(prod_orders_path, s3_config)
+            filename = production_order_id
+            if not filename.lower().endswith('.json'):
+                filename += ".json"
+            prod_path = f"{prod_orders_path.rstrip('/')}/{filename}"
+            if storage_prod.exists(prod_path):
+                prod_data = json.loads(storage_prod.read_text(prod_path))
+                if not ignore_duplicate and str(prod_data.get('virtual')).lower() == 'true':
+                    logger.info("Виртуальный заказ пропущен: %s", production_order_id)
+                    return finish(key)
+            else:
+                logger.warning("Файл производственного заказа не найден: %s", prod_path)
+
+        pages = load_pages(storage_templates, prn_templates_path)
         # Устанавливаем статус processing
         logger.info(f"[*] Установка статуса print-status:processing для {key}")
         storage_kodes.set_tags(json_s3_path, {'print-status': 'processing'})
+        processing = True
 
         vdf_template_s3_path = f"{prn_templates_path.rstrip('/')}/{vdf_template_name}"
         amica_json_s3_path = f"{prn_templates_path.rstrip('/')}/amica.json"
@@ -161,7 +160,7 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             local_json = temp_path / f"{key}.json"
             if not storage_kodes.exists(json_s3_path):
                 logger.error(f"[!] Файл {json_s3_path} не найден в S3")
-                return finish(None)
+                raise FileNotFoundError("Не найден обязательный входной файл")
             storage_kodes.download(json_s3_path, str(local_json))
 
             # 2. Скачиваем шаблоны и конфиги
@@ -172,13 +171,13 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             logger.info(f"[*] Скачивание шаблона {vdf_template_s3_path}...")
             if not storage_templates.exists(vdf_template_s3_path):
                 logger.error(f"[!] Шаблон {vdf_template_s3_path} не найден")
-                return finish(None)
+                raise FileNotFoundError("Не найден обязательный входной файл")
             storage_templates.download(vdf_template_s3_path, str(local_template))
 
             logger.info(f"[*] Скачивание конфигурации {amica_json_s3_path}...")
             if not storage_templates.exists(amica_json_s3_path):
                 logger.error(f"[!] Файл конфигурации {amica_json_s3_path} не найден")
-                return finish(None)
+                raise FileNotFoundError("Не найден обязательный входной файл")
             storage_templates.download(amica_json_s3_path, str(local_amica_json))
 
             logger.info(f"[*] Скачивание маппинга {mapping_json_s3_path}...")
@@ -194,7 +193,13 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             logger.info("[*] Конвертация JSON в CSV...")
             local_csv = temp_path / f"{key}.csv"
             if not convert_json_to_raw_csv(str(local_json), str(local_csv)):
-                return finish(None)
+                raise ValueError("Не удалось сформировать CSV")
+
+            options = {}
+            if pages.footer or pages.header:
+                prepare_pages(local_template, local_csv, pages, production_order_id, prod_data)
+                # A stable printer path also keeps immutable VDF retries byte-identical.
+                options["csv_source_path"] = "C:\\tmp\\" + local_csv.name
 
             # 4. Генерация VDF
             logger.info("[*] Генерация VDF файла...")
@@ -204,19 +209,14 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
                 new_csv_path=str(local_csv),
                 static_json_path=str(local_amica_json),
                 mapping_json_path=str(local_mapping),
-                output_vdf_path=str(local_vdf)
+                output_vdf_path=str(local_vdf),
+                **options,
             )
 
-            # Проверяем, что VDF был создан (имя могло измениться по маске, но по умолчанию оно такое же)
-            # В amica_generator.py по умолчанию output_vdf_path используется как база
-            if not local_vdf.exists():
-                # Пробуем найти любой .vdf во временной папке
-                vdf_files = list(temp_path.glob("*.vdf"))
-                if vdf_files:
-                    local_vdf = vdf_files[0]
-                else:
-                    logger.error("[!] VDF файл не был создан")
-                    return finish(None)
+            if not local_vdf.is_file():
+                raise FileNotFoundError("Не создан VDF задания")
+            if pages.footer or pages.header:
+                validate_output(local_vdf, local_csv, pages)
 
             # 5. Загружаем CSV и VDF в целевой бакет
             dest_csv_s3 = f"{prn_tasks_path.rstrip('/')}/{key}.csv"
@@ -245,10 +245,11 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
         # В случае ошибки сбрасываем статус в not-printed, чтобы можно было попробовать снова
         if isinstance(e, (OperationBusy, OperationConflict, ReconciliationRequired)):
             raise
-        try:
-            storage_kodes.set_tags(json_s3_path, {'print-status': 'not-printed'})
-        except:
-            pass
+        if processing:
+            try:
+                storage_kodes.set_tags(json_s3_path, {'print-status': 'not-printed'})
+            except Exception:
+                logger.exception('Не удалось вернуть задание в состояние not-printed')
         if lock_acquired and lock_path:
             try:
                 if not coordinated:

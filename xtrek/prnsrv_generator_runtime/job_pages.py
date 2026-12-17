@@ -1,4 +1,4 @@
-"""Optional first and last pages for one-column MagicPage box-label jobs."""
+"""Optional first and last pages for one-column MagicPage jobs."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -23,20 +23,20 @@ class JobPages:
     def from_config(cls, config: Mapping[str, Any] | None) -> JobPages:
         if config is None:
             return cls()
-        if set(config) != {"footer", "header"} or any(
+        if not isinstance(config, Mapping) or set(config) != {"footer", "header"} or any(
             type(flag) is not int or flag not in (0, 1) for flag in config.values()
         ):
             raise ValueError(f"{CONFIG_KEY} requires footer and header as integer 0 or 1")
         return cls(footer=bool(config["footer"]), header=bool(config["header"]))
 
 
-def add_page_records(csv: bytes, settings: JobPages) -> bytes:
+def add_page_records(csv: bytes, settings: JobPages, *, newline: bytes = b"\r\n") -> bytes:
     """Only print records change. Never request an SSCC for a service page."""
     if not (settings.header or settings.footer):
         return csv
-    title, separator, records = csv.partition(b"\r\n")
+    title, separator, records = csv.partition(newline)
     if title != b"C1" or not separator or not records.endswith(separator):
-        raise ValueError("Expected a single C1 column with CRLF records")
+        raise ValueError("Expected a single C1 column with terminated records")
     if settings.header:
         records = HEADER.encode() + separator + records
     if settings.footer:
@@ -47,7 +47,7 @@ def add_page_records(csv: bytes, settings: JobPages) -> bytes:
 def _overlay(page: ET.Element, column: str) -> ET.Element:
     jobs = page.findall("VariableExpression[Alias='JOB']")
     if column != "C1" or len(jobs) != 1 or page[-1].tag != "Page":
-        raise ValueError("Service pages require a compatible C1/JOB box template")
+        raise ValueError("Service pages require a compatible C1/JOB template")
     job = jobs[0]
     expressions = job.findall("ExpressionProperty/ExpressionSet/Expression")
     if len(expressions) != 1:
@@ -79,7 +79,7 @@ def _overlay(page: ET.Element, column: str) -> ET.Element:
         and all(int(e.findtext("ZOrder", "0")) < int(job.findtext("ZOrder", "0"))
                 for e in page[:-1] if e is not job)
     ):
-        raise ValueError("Invalid JOB condition or overlay in box template")
+        raise ValueError("Invalid JOB condition or overlay in template")
     return job
 
 
@@ -93,6 +93,13 @@ def prepare_job_template(template: bytes, source: Mapping[str, Any], job_uuid: s
     if len(pages) != 1:
         raise ValueError("Expected one VDPPage for box labels")
     page = pages[0]
+    return apply_pages(root, page, settings, column=column, count=count,
+                       operator=source["PasportData"].get("operator") if settings.footer else None,
+                       order=make_production_order_id(source, job_uuid) if settings.footer else "")
+
+
+def apply_pages(root, page, settings, *, column, count, operator, order):
+    """Render the same conditional objects for box labels and product codes."""
     job = _overlay(page, column)
     if settings.header:
         outline = deepcopy(job)
@@ -106,8 +113,7 @@ def prepare_job_template(template: bytes, source: Mapping[str, Any], job_uuid: s
         page.insert(len(page) - 1, outline)
         page.set("Elements", str(len(page)))
     if settings.footer:
-        operator = short_operator(source["PasportData"].get("operator"))
-        order = make_production_order_id(source, job_uuid)
+        operator = short_operator(operator)
         quantity = str(count)
         job.find(".//Result/Const").text = f"{operator}\n{order}\n{quantity}"
         # JOB dimensions are inches. Keep the two short lines inside the box
