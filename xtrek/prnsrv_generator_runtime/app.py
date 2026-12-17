@@ -1,9 +1,8 @@
 """Local xTrek reuse of the existing PrnsrvFunction business adapter.
 
 Source: cf-aggregate-ingress-pr12/prnsrv-generator/app.py at
-50b8264cf107fe6b53f530338ce5e939527db3a2. Only local integration subclasses
-are added elsewhere; CSV/VDF, templates, mapping, and immutable S3 semantics
-remain owned by this upstream adapter and pinned prnsrv package.
+50b8264cf107fe6b53f530338ce5e939527db3a2. The local adapter adds optional job pages before the pinned
+prnsrv renderer computes the CSV checksum and VDF page range.
 """
 
 from __future__ import annotations
@@ -32,6 +31,7 @@ from prnsrv import (
 )
 
 from .config import Settings
+from .job_pages import CONFIG_KEY, JobPages, add_page_records, prepare_job_template
 from .storage import (
     ImmutableObjectConflict,
     ObjectAlreadyExists,
@@ -83,11 +83,13 @@ class PrnsrvFunction:
         storage: S3Storage,
         settings: Settings,
         allocator: Any | None = None,
+        pages: JobPages | None = None,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
         self.storage = storage
         self.settings = settings
         self._allocator = allocator
+        self._pages = pages
         self.now = now
 
     def _allocator_client(self) -> Any:
@@ -290,6 +292,13 @@ class PrnsrvFunction:
         route = resolve_route(source)
         template_name = resolve_template_name(source)
         template_bytes = self._load_template(bucket, template_name)
+        # Snapshot once per new job so the VDF and CSV always agree.
+        pages = self._pages or JobPages.from_config(
+            self.storage.get_json_optional(self.settings.templates_bucket or bucket, CONFIG_KEY)
+        )
+        template_bytes = prepare_job_template(
+            template_bytes, source, job_uuid, count_decision.count, pages, self.settings.column_name
+        )
         mapping_items = self._load_mapping(bucket)
         allocation_args: dict[str, Any] = {
             "job_uuid": job_uuid,
@@ -306,6 +315,7 @@ class PrnsrvFunction:
             count_decision.count,
             column_name=self.settings.column_name,
         )
+        csv_bytes = add_page_records(csv_bytes, pages)
         csv_key, vdf_key = self._output_keys(job_uuid, route)
         windows_csv_path = (
             self.settings.windows_csv_dir.rstrip("\\/") + "\\" + f"{job_uuid}.csv"

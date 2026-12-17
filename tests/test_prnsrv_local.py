@@ -183,6 +183,7 @@ def make_local_function(monkeypatch, *, history=True, count=2):
     storage.objects[(BUCKET, source_key)] = json.dumps(source).encode()
     storage.objects[(BUCKET, 'templates/fixture.vdf')] = b'<Root/>'
     storage.objects[(BUCKET, 'config/mapping.json')] = b'[]'
+    storage.objects[(BUCKET, 'config/prnsrv.json')] = b'{"footer":0,"header":0}'
     function = runtime.LocalPrnsrvFunction(
         storage=storage, settings=Settings(
             bucket_id=BUCKET, templates_bucket=BUCKET, templates_prefix='templates/',

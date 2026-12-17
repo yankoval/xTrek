@@ -36,7 +36,7 @@ from .storage import get_storage, LocalStorage, S3Storage
 from .config_loader import load_config
 from .equipment_task_contract import unlimited_aggregation_source
 from .utilisation_attributes import build_utilisation_attributes
-from .production_order_identity import safe_production_order_component
+from .production_order_identity import make_production_order_id, safe_production_order_component
 from .direct_mode import validate_direct_document
 from .sign import DocumentSigner, SigningError
 from .aggregation_builder import (
@@ -657,7 +657,7 @@ def process_incoming_task(s3_full_key: str):
             task_uuid = uuid_key(original_filename[:-5])
             if task_uuid == uuid_key(prod_data['emissionDocumentId']):
                 raise ValueError('Task and emission must have distinct filenames')
-            production_order_id = 'T-direct-' + task_uuid
+            production_order_id = make_production_order_id(prod_data, task_uuid)
             target_path = production_orders_path.rstrip('/') + '/' + production_order_id + '.json'
             publish_once(get_storage(target_path, s3_config), target_path,
                          validate_document_size(prod_data))
@@ -680,13 +680,7 @@ def process_incoming_task(s3_full_key: str):
         prod_data['GtinType'] = gtin_type
         prod_data['TaskType'] = task_type
 
-        article = prod_data.get('Article', 'unknown')
-        batch_number = pasport.get('Batch_number', 'unknown')
-
-        safe_article = safe_production_order_component(article)
-        safe_batch_number = safe_production_order_component(batch_number)
-        safe_source_stem = safe_production_order_component(original_filename[:-5])
-        production_order_id = f"T-{safe_article}-{safe_batch_number}-{safe_source_stem}"
+        production_order_id = make_production_order_id(prod_data, original_filename[:-5])
         new_filename = f"{production_order_id}.json"
         target_path = f"{production_orders_path.rstrip('/')}/{new_filename}"
 

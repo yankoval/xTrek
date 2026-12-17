@@ -12,6 +12,7 @@ from .prnsrv_local_allocator import LocalPrnsrvAllocator
 from .prnsrv_generator_runtime.app import PrnsrvFunction
 from .prnsrv_generator_runtime.config import Settings
 from .prnsrv_generator_runtime.storage import S3Storage
+from .prnsrv_generator_runtime.job_pages import JobPages
 
 
 PROTECTED_UNCERTAIN_UUIDS = {'623c20fa-f90c-4478-aeae-9c6635cedc9f'}
@@ -75,6 +76,7 @@ def _load_source(s3_config: Mapping[str, Any], bucket: str, key: str) -> dict[st
 def process_local_prnsrv_s3_event(*, bucket: str, key: str,
                                   runtime_config: Mapping[str, Any],
                                   event_id: str | None = None,
+                                  pages: JobPages | None = None,
                                   session_factory: Callable[[], Any] | None = None) -> dict[str, Any]:
     """Ready event handler called from tasks.process_s3_event for Задания/ keys.
 
@@ -148,7 +150,7 @@ def process_local_prnsrv_s3_event(*, bucket: str, key: str,
         isinstance(eligible, Mapping) and eligible.get(target_uuid) == source_hash
     )
     function = LocalPrnsrvFunction(
-        storage=S3Storage(client), settings=settings, allocator=allocator,
+        storage=S3Storage(client), settings=settings, allocator=allocator, pages=pages,
         history_reconciled=history_reconciled, local_prefix=prefix,
     )
     return function.process_object(bucket=bucket, key=key, event_id=event_id)
