@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -11,6 +12,8 @@ from pathlib import Path
 from datetime import datetime
 
 from .pallet_label_pipeline import prepare_report_label_messages
+from .max_routing import APPROVED_CHATS, LEGACY_CHAT, route_chat
+from .max_retry import MaxRetryLater
 from .pallet_label_max_notifier import DeliveryConflict, DeliveryUncertain, DeliveryLedger, MaxPalletLabelNotifier
 
 PROTECTED_UUID = '623c20fa-f90c-4478-aeae-9c6635cedc9f'
@@ -28,9 +31,19 @@ class SnapshotStorage:
 
 
 def read_snapshot(client, bucket, key):
-    head = client.head_object(Bucket=bucket, Key=key)
-    response = client.get_object(Bucket=bucket, Key=key, IfMatch=head['ETag'])
-    return json.loads(response['Body'].read()), head
+    from botocore.exceptions import BotoCoreError, ClientError
+    try:
+        head = client.head_object(Bucket=bucket, Key=key)
+        response = client.get_object(Bucket=bucket, Key=key, IfMatch=head['ETag'])
+        with closing(response['Body']) as body:
+            return json.loads(body.read().decode('utf-8-sig')), head
+    except ClientError as exc:
+        status = exc.response.get('ResponseMetadata', {}).get('HTTPStatusCode', 0)
+        if status not in (408, 412, 429) and status < 500:
+            raise
+        raise MaxRetryLater(60, 'Pallet S3 snapshot deferred') from exc
+    except (BotoCoreError, OSError) as exc:
+        raise MaxRetryLater(60, 'Pallet S3 snapshot deferred') from exc
 
 
 def validate_source(report_id, source, source_head, settings):
@@ -57,7 +70,7 @@ def deliver_pallet_report(*, report_key, runtime_config, delivery_config_path=No
     settings = json.loads(Path(config_path).read_text())
     if settings.get('enabled') is not True:
         return {'state': 'DISABLED'}
-    if (str(settings['chat_id']) != '-72448994566325'
+    if (str(settings['chat_id']) != LEGACY_CHAT
             or str(settings['bot_user_id']) != '259171708'):
         raise ValueError('Pallet recipient differs from the approved identity')
     if not re.fullmatch(r'equipment-reports/[^/]+\.json', report_key):
@@ -70,16 +83,14 @@ def deliver_pallet_report(*, report_key, runtime_config, delivery_config_path=No
         return {'state': 'PREVIOUSLY_GET_CONFIRMED', 'report_id': report_id}
     client = boto3.client('s3', **runtime_config['s3_config'])
     task_bucket = settings['task_bucket']
-    if settings.get('all_valid_assigned_reports') is not True:
-        source, source_head = read_snapshot(client, task_bucket, f'Задания/{uid}.json')
-        validate_source(report_id, source, source_head, settings)
-    elif report_id not in settings['backlog_report_ids']:
+    backlog = report_id in settings['backlog_report_ids'] or uid in settings['backlog_source_uuids']
+    if settings.get('all_valid_assigned_reports') is not True or report_id not in settings['backlog_report_ids']:
         # Future sources remain bounded by the explicit cutoff.
         source, source_head = read_snapshot(client, task_bucket, f'Задания/{uid}.json')
         validate_source(report_id, source, source_head, settings)
     report, _ = read_snapshot(client, settings['report_bucket'], report_key)
     task_key = f'equipment-tasks/{report_id}.json'
-    task, _ = read_snapshot(client, task_bucket, task_key)
+    task, task_head = read_snapshot(client, task_bucket, task_key)
     labels = prepare_report_label_messages(
         report_storage=SnapshotStorage({report_key: report}),
         task_storage=SnapshotStorage({task_key: task}), report_key=report_key)
@@ -96,8 +107,14 @@ def deliver_pallet_report(*, report_key, runtime_config, delivery_config_path=No
     session = requests.Session()
     session.verify = env['MAX_CA_FILE']
     ledger = DeliveryLedger(settings['ledger_path'])
+    chat = ledger.report_chat(report_id)
+    if chat is None:
+        chat = LEGACY_CHAT if backlog else route_chat(
+            client, task_bucket, report_id, task_head['LastModified'], source=source)
+    if chat not in APPROVED_CHATS:
+        raise DeliveryConflict('Pallet recipient outside approved chats')
     history_seed = []
-    if settings.get('history_snapshot_path'):
+    if chat == LEGACY_CHAT and settings.get('history_snapshot_path'):
         snapshot_bytes = Path(settings['history_snapshot_path']).read_bytes()
         if hashlib.sha256(snapshot_bytes).hexdigest() != settings['history_snapshot_sha256']:
             raise ValueError('History snapshot checksum mismatch')
@@ -112,7 +129,7 @@ def deliver_pallet_report(*, report_key, runtime_config, delivery_config_path=No
             raise ValueError('Incomplete history snapshot or uncovered history gap')
         history_seed = snapshot['messages']
     notifier = MaxPalletLabelNotifier(
-        token=env['MAX_BOT_TOKEN'], chat_id=str(settings['chat_id']),
+        token=env['MAX_BOT_TOKEN'], chat_id=chat,
         expected_bot_user_id=str(settings['bot_user_id']), ledger=ledger,
         session=session, history_start_ms=settings['history_start_ms'],
         history_seed=history_seed, max_history_pages=settings.get('history_max_pages', 100),
@@ -121,7 +138,7 @@ def deliver_pallet_report(*, report_key, runtime_config, delivery_config_path=No
     results = []
     for label in labels:
         output = Path(settings['png_root']) / label.report_id / label.file_name
-        row = ledger.get(label.report_id, label.sscc, str(settings['chat_id']))
+        row = ledger.get(label.report_id, label.sscc, chat)
         if row and row['state'] == 'CONFIRMED':
             if (row['source_hash'] not in (label.source_hash, 'legacy-uncertain')
                     or row['file_name'] != label.file_name):
@@ -151,4 +168,4 @@ def deliver_pallet_report(*, report_key, runtime_config, delivery_config_path=No
             os.replace(temp, output)
         result = notifier.deliver(label)
         results.append({'sscc': label.sscc, 'png_sha256': hashlib.sha256(label.png_bytes).hexdigest(), **result})
-    return {'state': 'DELIVERED', 'report_id': report_id, 'labels': results}
+    return {'state': 'DELIVERED', 'report_id': report_id, 'chat_id': chat, 'labels': results}

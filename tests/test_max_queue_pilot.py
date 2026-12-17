@@ -179,6 +179,61 @@ def skew_storage(event):
     return storage
 
 
+@pytest.mark.parametrize("passport,expected", [
+    ({}, pilot.CHAT), (None, pilot.CHAT), ({"operator": None}, pilot.CHAT),
+    ({"operator": " "}, pilot.CHAT), ({"operator": "Other"}, pilot.CHAT),
+    ({"operator": " A "}, "-82515704780179"), ({"operator": "B"}, "-82515704780179"),
+    ({"operator": "C"}, "-72337156083728"),
+])
+def test_ready_task_routes_from_original_order(event, monkeypatch, passport, expected):
+    monkeypatch.setenv("XTREK_MAX_ROUTING_FROM_UTC", event["ready_at"])
+    storage = skew_storage(event)
+    config = {"default_chat": pilot.CHAT, "operators": {
+        "A": "-82515704780179", "B": "-82515704780179", "C": "-72337156083728"}}
+    source = {"operator": "A", "PasportData": passport}
+    storage.get_object.side_effect = [
+        storage.get_object.return_value,
+        {"Body": io.BytesIO(json.dumps(config).encode())},
+        {"Body": io.BytesIO(json.dumps(source).encode())},
+    ]
+    prepared = pilot.prepare(storage, KEY)
+    assert [c.kwargs["Key"] for c in storage.get_object.call_args_list] == [
+        KEY, "config/max-routing.json", "Задания/00000000-0000-4000-8000-000000000001.json"]
+    post = Mock(return_value=Mock(status_code=200, json=lambda: {"message": {"body": {"mid": "mid.ok"}}}))
+    pilot.send(prepared, post, "token", "ca", 1)
+    assert post.call_args.kwargs["params"]["chat_id"] == expected
+
+
+def test_routing_failure_retains_queue_event(event, monkeypatch):
+    monkeypatch.setenv("XTREK_MAX_ROUTING_FROM_UTC", event["ready_at"])
+    storage = skew_storage(event)
+    storage.get_object.side_effect = [storage.get_object.return_value, TimeoutError()]
+    with pytest.raises(pilot.PilotRetry):
+        pilot.prepare(storage, KEY)
+
+
+def test_missing_operator_respects_configured_default_not_hardcoded_chat():
+    from xtrek.max_routing import select_chat
+    config = {"default_chat": "-72337156083728", "operators": {"": pilot.CHAT}}
+    for data in ({}, {"PasportData": {}}, {"PasportData": {"operator": " "}}):
+        assert select_chat(config, data) == config["default_chat"]
+
+
+def test_legacy_task_keeps_original_chat_after_cutover(event, monkeypatch):
+    monkeypatch.setenv("XTREK_MAX_ROUTING_FROM_UTC", "2099-01-01T00:00:00Z")
+    storage = skew_storage(event)
+    assert pilot.prepare(storage, KEY) == event
+    storage.get_object.assert_called_once()
+
+
+def test_foreign_chat_not_accepted_even_with_recomputed_identity(event):
+    event.update(chat_id="-42", event_id=pilot.identity(KEY, "-42"))
+    post = Mock()
+    with pytest.raises(pilot.PilotInvalid):
+        pilot.send(event, post, "token", "ca", 1)
+    post.assert_not_called()
+
+
 @pytest.mark.parametrize('mode', ['explicit', 'automatic'])
 @pytest.mark.parametrize('seconds', [1, 17, 3600])
 def test_producer_clock_ahead_of_s3_can_deliver(event, tmp_path, monkeypatch, mode, seconds):
