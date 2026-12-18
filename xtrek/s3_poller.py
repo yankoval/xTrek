@@ -339,6 +339,10 @@ def input_envelope(bucket, key, obj, prefix, input_bucket, env=None):
     if (bucket != input_bucket or not key.startswith(prefix + 'Задания/')
             or not chat_intake.input_enabled(obj.get('LastModified'), env)):
         return None
+    return source_envelope(bucket, key, obj)
+
+
+def source_envelope(bucket, key, obj):
     return dict(id=event_identity(bucket, key, obj, ()), ETag=obj['ETag'], Size=obj['Size'],
                 LastModified=_utc(obj['LastModified']), VersionId=obj.get('VersionId'))
 

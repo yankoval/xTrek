@@ -93,13 +93,29 @@ class OperationState:
                 pass
             raise
 
-    def acquire(self, *, retry_idempotent_external=False, recheck_complete=False):
+    def confirm_invalid_gtin(self):
+        """Only legacy validation before order creation left this ready fingerprint."""
+        stored = self.storage.read_lock_object(self.path)
+        if not stored:
+            return
+        previous = json.loads(stored[0])
+        if (self.operation != 'normalize-task' or previous.get('operation') != self.operation
+                or previous.get('version') != 1 or previous.get('business_key') != self.business_key
+                or not self.input_hash or previous.get('input_hash') != self.input_hash
+                or previous.get('phase') != 'ready' or previous.get('invalid_gtin') is True):
+            return
+        if self._persist(dict(previous, invalid_gtin=True), stored[1]) is None:
+            raise OperationBusy('Normalization changed during rejection: ' + self.path)
+
+    def acquire(self, *, retry_idempotent_external=False, recheck_complete=False, corrected_input=False):
         stored = self.storage.read_lock_object(self.path)
         previous, etag = (json.loads(stored[0]), stored[1]) if stored else (None, None)
         if previous:
+            correction = (corrected_input and self.operation == 'normalize-task'
+                          and previous.get('phase') == 'ready' and previous.get('invalid_gtin') is True)
             if (previous.get('version') != 1 or previous.get('operation') != self.operation
                     or previous.get('business_key') != self.business_key
-                    or previous.get('input_hash') != self.input_hash):
+                    or (previous.get('input_hash') != self.input_hash and not correction)):
                 raise OperationConflict('Operation identity/input conflict: ' + self.path)
             phase = previous.get('phase')
             if phase == 'rejected':
@@ -280,7 +296,8 @@ def guarded(operation, *, input_path=None, resume=None, cache_none=False, config
                                    operation, business_key, input_hash,
                                    retry_mode='local-sscc-v1' if safe_local_retry else None)
             result = guard.acquire(retry_idempotent_external=safe_local_retry,
-                                   recheck_complete=recheck_complete)
+                                   recheck_complete=recheck_complete,
+                                   corrected_input=bound.arguments.get('expected_source') is not None)
             if guard.cached:
                 if resume and guard.value['phase'] == 'accepted':
                     result = resume(config, business_key, result)
