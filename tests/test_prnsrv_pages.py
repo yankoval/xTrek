@@ -49,7 +49,7 @@ def test_page_order_and_conditions(header, footer):
     job = page.find("VariableExpression[Alias='JOB']")
     assert job.findtext(".//Operand/Const") == FOOTER
     if footer:
-        assert job.findtext(".//Result/Const") == f"KladoMa\nT-7146-77-002-01-{UUID}\n2"
+        assert job.findtext(".//Result/Const") == f"KladoMa\nT-7146-77-002-01-{UUID}\n01\n2"
         assert job.findtext("Text/Alignment_H") == "Left"
         assert job.findtext("IsAutoWrap") == "false"
     if header:
@@ -123,7 +123,7 @@ def test_order_identifier_and_one_line_per_field():
     cfg = JobPages()
     data = {"Article": "A/B", "PasportData": {"Batch_number": "01\n02", "operator": None}}
     xml = prepare_job_template(TEMPLATE, data, UUID, 15, cfg)
-    assert ET.fromstring(xml).findtext(".//Result/Const") == f"NA\nT-A_B-01_02-{UUID}\n15"
+    assert ET.fromstring(xml).findtext(".//Result/Const") == f"NA\nT-A_B-01_02-{UUID}\n01 02\n15"
     data["directMode"] = True
     xml = prepare_job_template(TEMPLATE, data, UUID, 15, cfg)
     assert ET.fromstring(xml).findtext(".//Result/Const").splitlines()[1] == f"T-direct-{UUID}"
@@ -172,3 +172,26 @@ def test_supervisor_snapshot_used_without_second_read(monkeypatch):
     assert fn.process_object(bucket=BUCKET, key=key)["result"] == "GENERATED"
     csv = storage.get_bytes(BUCKET, f"printer-tasks/{UUID}.csv")
     assert len(alloc.calls) == 1 and len(csv.splitlines()) == 3
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("12.2029-C-02-14", ["12.2029-C-02-14"]),
+    (" 07/2029-C-01-20 ", ["07/2029-C-01-20"]),
+    ("001\r\n02", ["001 02"]), ("01&<2>", ["01&<2>"]),
+    (0, ["0"]), (None, []), ("   ", []),
+])
+def test_series_from_passport_even_for_direct_order(value, expected):
+    source = {"directMode": True, "PasportData": {"Batch_number": value}}
+    xml = prepare_job_template(TEMPLATE, source, UUID, 33, JobPages())
+    result = ET.fromstring(xml).findtext(".//Result/Const")
+    assert result.splitlines() == ["NA", f"T-direct-{UUID}", *expected, "33"]
+
+
+def test_series_fits_small_footer_without_wrapping_id():
+    tiny = TEMPLATE.replace(b"1.26", b"0.393701")
+    source = {"Article": "A" * 100, "PasportData": {"Batch_number": "12.2029-C-02-14"}}
+    xml = prepare_job_template(tiny, source, UUID, 1300, JobPages())
+    job = ET.fromstring(xml).find(".//VariableExpression")
+    assert job.findtext(".//Result/Const").splitlines()[2:] == ["12.2029-C-02-14", "1300"]
+    assert 3 <= float(job.findtext("Text/TextFont/Size")) <= 4
+    assert job.findtext("IsAutoWrap") == "false"

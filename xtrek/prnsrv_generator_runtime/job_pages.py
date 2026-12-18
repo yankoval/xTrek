@@ -94,11 +94,24 @@ def prepare_job_template(template: bytes, source: Mapping[str, Any], job_uuid: s
         raise ValueError("Expected one VDPPage for box labels")
     page = pages[0]
     return apply_pages(root, page, settings, column=column, count=count,
-                       operator=source["PasportData"].get("operator") if settings.footer else None,
+                       passport=source.get("PasportData") or {},
                        order=make_production_order_id(source, job_uuid) if settings.footer else "")
 
 
-def apply_pages(root, page, settings, *, column, count, operator, order):
+def _batch_line(value: Any) -> str:
+    """Use the passport value, preserving leading zeros and original separators."""
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return ""
+    printable = "".join(c if c.isprintable() else " " for c in str(value))
+    return " ".join(printable.split())
+
+
+def _batch_width(text: str) -> float:
+    # Approximate Arial Bold advances in em, including a small printing margin.
+    return sum(0.58 if c in "0123456789" else 0.36 if c in ".-/ " else 0.85 for c in text)
+
+
+def apply_pages(root, page, settings, *, column, count, passport, order):
     """Render the same conditional objects for box labels and product codes."""
     job = _overlay(page, column)
     if settings.header:
@@ -113,18 +126,25 @@ def apply_pages(root, page, settings, *, column, count, operator, order):
         page.insert(len(page) - 1, outline)
         page.set("Elements", str(len(page)))
     if settings.footer:
-        operator = short_operator(operator)
+        operator = short_operator(passport.get("operator"))
+        batch = _batch_line(passport.get("Batch_number"))
         quantity = str(count)
-        job.find(".//Result/Const").text = f"{operator}\n{order}\n{quantity}"
-        # JOB dimensions are inches. Keep the two short lines inside the box
-        # even on 10 mm stock. The ID never determines the font size.
+        lines = [operator, order]
+        if batch:
+            lines.append(batch)
+        lines.append(quantity)
+        job.find(".//Result/Const").text = "\n".join(lines)
+        # Keep the operator, series and count visible. Only the ID may clip.
         rect = job.find("Rect")
         font = job.find("Text/TextFont/Size")
         width_pt = 72 * float(rect.attrib["Width"])
         height_pt = 72 * float(rect.attrib["Height"])
-        fit = min(width_pt / (0.72 * max(len(operator), len(quantity))), height_pt / 4)
+        width_em = max(0.72 * max(len(operator), len(quantity)), _batch_width(batch))
+        fit = min(width_pt / width_em, height_pt / (len(lines) + 1))
         if fit < float(font.text):
-            font.text = str(max(1, int(fit)))
+            # Retain whole-point sizing for legacy three-line jobs.
+            steps = 2 if batch else 1
+            font.text = f"{max(1, int(fit * steps) / steps):g}"
         # Clip the right edge of long IDs without wrapping the count off the label.
         job.find("Text/Alignment_H").text = "Left"
         job.find("IsAutoWrap").text = "false"

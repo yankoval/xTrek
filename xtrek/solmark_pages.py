@@ -71,9 +71,9 @@ def prepare_pages(template, csv, settings, order_id, production_order):
     _check_layout(page, job.find("Rect"))
     page.insert(1, job)
     page.set("Elements", str(len(page)))
-    operator = (production_order.get("PasportData") or {}).get("operator")
+    passport = production_order.get("PasportData") or {}
     template.write_bytes(apply_pages(root, page, settings, column="C1", count=count,
-                                     operator=operator, order=order))
+                                     passport=passport, order=order))
     csv.write_bytes(add_page_records(raw, settings, newline=b"\n"))
 
 
