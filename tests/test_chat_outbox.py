@@ -470,3 +470,144 @@ def test_pausing_outbox_cannot_unlock_existing_report(case, monkeypatch):
             chat_outbox.document(cfg, event, key)
         with pytest.raises(RuntimeError, match='paused'):
             chat_outbox.document(cfg, data, KEY)
+
+
+@pytest.fixture
+def legacy(case, router, monkeypatch):
+    cfg, storage, stop, data = case
+    tasks, task, _ = router
+    tasks.config.update(cfg)
+    monkeypatch.setenv('XTREK_INPUT_FEEDBACK_FROM_UTC', '2026-12-18T12:00:00Z')
+    monkeypatch.setattr(tasks, 'get_storage', lambda *args: storage)
+    monkeypatch.setattr(chat_outbox, 'get_storage', lambda *args: storage)
+    business = MagicMock(return_value='created')
+    monkeypatch.setattr(tasks, 'logic_create_order', business)
+    monkeypatch.setattr(task, 'retry', MagicMock(side_effect=Retry()))
+    old = dict(bucket=data['bucket'], key=KEY)
+    return task, old, data['input_event']['id'], business
+
+
+def test_recover_retry_with_milliseconds_and_correct_same_key(case, legacy, monkeypatch):
+    from xtrek.operation_state import OperationState, fingerprint, OperationConflict
+    cfg, storage, stop, data = case
+    task, old, tid, business = legacy
+    full = old['bucket'] + '/' + KEY
+    def guard(source):
+        return OperationState(storage, cfg['operation_state_path'], 'normalize-task', full,
+                              fingerprint(json.dumps(source)))
+    previous = guard(RAW)
+    previous.acquire()
+    previous.release_safe()
+    replacement = dict(RAW, Gtin='123456')
+    with pytest.raises(OperationConflict):
+        guard(replacement).acquire(corrected_input=True)
+    for count in (1, 202):
+        assert isinstance(task.apply(args=[old], task_id=tid, retries=count).result, TerminalRecorded)
+    task.retry.assert_not_called()
+    business.assert_not_called()
+    assert stop.load()[0]['phase'] == 'blocked'
+    assert storage.tags[old['bucket'], KEY]['outbox'] == 'created:' + stop.event_id
+    raw = storage.objects[stop.message][0]
+    doc = delivery.verify(raw, stop.event_id)
+    assert doc['source_event_id'] == tid and doc['category'] == 'input_gtin'
+    assert 'старой загрузке' in doc['text'] and doc['chat_id'] == CHAT
+    assert len(storage.objects) == 3 and 'input_event' not in old
+    storage.reset_source(replacement)
+    assert task.apply(args=[old], task_id=tid, retries=2).result == 'Skipped: legacy input replaced'
+    business.assert_not_called()
+    monkeypatch.setenv('XTREK_INPUT_FEEDBACK_FROM_UTC', '2026-12-18T10:00:00Z')
+    entry = input_envelope(old['bucket'], KEY, storage.obj, '', old['bucket'])
+    entry['read_version'] = 'version'
+    assert entry['id'] != tid
+    assert task.apply(args=[dict(old, input_event=entry)], task_id=entry['id']).successful()
+    business.assert_called_once_with(full, source_data=replacement, versioned=True)
+    with pytest.raises(OperationConflict):
+        guard(replacement).acquire()
+    fixed = guard(replacement)
+    fixed.acquire(corrected_input=True)
+    fixed.finish('order')
+    previous.confirm_invalid_gtin()
+    with pytest.raises(OperationConflict):
+        previous.acquire(corrected_input=True)
+
+
+@pytest.mark.parametrize('status', ['404', 'AccessDenied', 'NoSuchBucket', 'visible'])
+def test_deleted_retry_requires_confirmation(case, legacy, monkeypatch, status):
+    cfg, storage, stop, data = case
+    task, old, tid, business = legacy
+    lookup = MagicMock(return_value={'Contents': [dict(storage.obj, Key=KEY + '.backup')]})
+    monkeypatch.setattr(storage, 'list_objects_v2', lookup)
+    error = ClientError({'Error': {'Code': status}}, 'HeadObject')
+    head = MagicMock(side_effect=None if status == 'visible' else error)
+    monkeypatch.setattr(storage, 'head_object', head, raising=False)
+    result = task.apply(args=[old], task_id=tid, retries=3)
+    lookup.assert_called_once_with(Bucket=old['bucket'], Prefix=KEY, MaxKeys=1)
+    head.assert_called_once_with(Bucket=old['bucket'], Key=KEY)
+    if status == '404':
+        assert result.result == 'Skipped: legacy input deleted'
+        task.retry.assert_not_called()
+    else:
+        assert result.state == 'RETRY'
+        assert task.retry.call_args.kwargs['kwargs']['data'] == old
+    assert not storage.objects
+    business.assert_not_called()
+
+
+def test_recovered_catalog_failure_keeps_retrying(case, legacy):
+    cfg, storage, stop, data = case
+    task, old, tid, business = legacy
+    storage.reset_source(dict(RAW, Gtin='1'))
+    tid = event_identity(old['bucket'], KEY, storage.obj, ())
+    business.side_effect = ValueError('NK API error or connection failed for GTIN 1')
+    assert task.apply(args=[old], task_id=tid, retries=240).state == 'RETRY'
+    assert business.call_args.kwargs['versioned']
+    assert not storage.objects
+
+
+def test_legacy_rejection_retries_persistence_only(case, legacy, monkeypatch):
+    cfg, storage, stop, data = case
+    task, old, tid, business = legacy
+    with monkeypatch.context() as scoped:
+        scoped.setattr(storage, 'write_lock_object', MagicMock(side_effect=OSError()))
+        assert task.apply(args=[old], task_id=tid, retries=8).state == 'RETRY'
+    intent = task.retry.call_args.kwargs['kwargs']
+    assert intent['terminal_failure'] == 'input_gtin'
+    monkeypatch.setattr(storage, 'list_objects_v2', MagicMock(side_effect=AssertionError))
+    assert isinstance(task.apply(kwargs=intent, task_id=tid, retries=9).result, TerminalRecorded)
+    assert stop.load()[0]['phase'] == 'blocked'
+    business.assert_not_called()
+
+
+def test_old_envelope_does_not_bypass_cutoff(case, legacy):
+    cfg, storage, stop, data = case
+    task, old, tid, business = legacy
+    assert task.apply(args=[data], task_id=tid, retries=5).state == 'RETRY'
+    business.assert_not_called()
+    assert not storage.objects
+
+
+def test_legacy_replaced_between_list_and_get(case, legacy, monkeypatch):
+    cfg, storage, stop, data = case
+    task, old, tid, business = legacy
+    changed = ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'GetObject')
+    get = MagicMock(side_effect=changed)
+    monkeypatch.setattr(storage, 'get_object', get)
+    assert task.apply(args=[old], task_id=tid, retries=1).result == 'Skipped: source replaced'
+    assert get.call_args.kwargs['IfMatch'] == storage.obj['ETag']
+    assert not storage.objects
+    business.assert_not_called()
+
+
+@pytest.mark.parametrize('phase', ['held', 'external', 'uncertain', 'accepted', 'complete'])
+def test_invalid_gtin_cannot_release_an_active_or_committed_order(case, phase):
+    from xtrek.operation_state import OperationState, OperationConflict
+    cfg, storage, stop, data = case
+    args = storage, cfg['operation_state_path'], 'normalize-task', KEY
+    first = OperationState(*args, 'original')
+    first.acquire()
+    first.update(phase)
+    before = storage.read_lock_object(first.path)
+    first.confirm_invalid_gtin()
+    assert storage.read_lock_object(first.path) == before
+    with pytest.raises(OperationConflict):
+        OperationState(*args, 'replacement').acquire(corrected_input=True)

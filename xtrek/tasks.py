@@ -1232,7 +1232,23 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
             return 'Skipped: non-message outbox object'
         return _deliver_chat_event(self, key)
 
+    request = getattr(self, 'request', None)
+    request_id = getattr(request, 'id', None)
+    recovered = (bucket == INPUT_BUCKET and key.startswith('Задания/') and key.lower().endswith('.json')
+                 and 'input_event' not in data and terminal_failure is None
+                 and chat_intake.enabled() and os.environ.get('XTREK_INPUT_FEEDBACK_FROM_UTC')
+                 and getattr(request, 'retries', 0) > 0
+                 and bool(re.fullmatch('[0-9a-f]{64}', request_id or '')))
+    original = data
     try:
+        if recovered:
+            storage = get_storage(f's3://{full_key}', config.get('s3_config'))
+            try:
+                data = chat_outbox.recover_input(storage, data, request_id)
+            except ObjectReplaced:
+                return 'Skipped: legacy input replaced'
+            if data is None:
+                return 'Skipped: legacy input deleted'
         stop = open_document(config, data, key)
         if stop:
             saved = stop.load()
@@ -1248,7 +1264,7 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
         raise
     except Exception as exc:
         logging.getLogger(__name__).warning('Document stop check deferred error=%s', type(exc).__name__)
-        return _retry_terminal_persistence(self, data, terminal_failure, terminal_facts)
+        return _retry_terminal_persistence(self, original, terminal_failure, terminal_facts)
     source = None
     print(f"\n[ROUTER] Новое событие S3: {full_key}")
 
@@ -1259,7 +1275,7 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
             source_storage = get_storage(f"s3://{full_key}", config.get('s3_config'))
             if 'input_event' in data:
                 try:
-                    source, denied = chat_outbox.read_input(source_storage, data)
+                    source, denied = chat_outbox.read_input(source_storage, data, recovered=recovered)
                 except ObjectReplaced:
                     return 'Skipped: source replaced'
                 if denied:

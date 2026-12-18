@@ -9,7 +9,7 @@ import time
 from . import chat_intake, max_routing
 from .chat_delivery import (SCHEMA, TTL, allowed_recipient, canonical, guard_path, path_for, signed,
                             strict_tags, update_tags, verify)
-from .operation_state import OperationBusy
+from .operation_state import OperationBusy, OperationState, fingerprint
 from .storage import get_storage
 from .terminal_feedback import ACTIONS, display_value, event_identity, source_stage
 from .terminal_feedback_facts import validated_facts
@@ -21,12 +21,37 @@ def input_identity(source_id):
     return hashlib.sha256(canonical(['production-task-v1', source_id]).encode()).hexdigest()
 
 
-def read_input(storage, data):
+def recover_input(storage, data, task_id):
+    """Bind a queued legacy retry to its original LIST version, never just its key."""
+    from .s3_poller import source_envelope, error_kind, ObjectReplaced
+    bucket, key = data['bucket'], data['key']
+    # HEAD alone loses subsecond precision. An exact match sorts before
+    # any longer key starting with the same bytes. Never scan a directory.
+    page = storage.s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=1)
+    obj = next((o for o in page.get('Contents', []) if o['Key'] == key), None)
+    if obj is None:
+        try:
+            storage.s3.head_object(Bucket=bucket, Key=key)
+        except Exception as exc:
+            if error_kind(exc) == 'missing':
+                return None
+            raise
+        raise RuntimeError('Source not yet visible in LIST')
+    if not obj.get('ETag') or obj.get('Size') is None:
+        raise RuntimeError('Incomplete retry metadata')
+    chat_intake.instant(obj['LastModified'])
+    entry = source_envelope(bucket, key, obj)
+    if entry['id'] != task_id:
+        raise ObjectReplaced()
+    return dict(data, input_event=entry)
+
+
+def read_input(storage, data, *, recovered=False):
     from .s3_poller import event_identity as source_identity, read_matching_source, ObjectReplaced, error_kind
     info = data['input_event']
     bucket, key = data['bucket'], data['key']
     if (source_identity(bucket, key, info, ()) != info['id']
-            or not chat_intake.input_enabled(info['LastModified'])):
+            or (not recovered and not chat_intake.input_enabled(info['LastModified']))):
         raise RuntimeError('Unexpected input identity or disabled feedback')
     # A rejected event already contains an allowlisted snapshot. A later
     # correction at this key must neither authorize it nor change its route.
@@ -38,7 +63,9 @@ def read_input(storage, data):
         if error_kind(exc) in ('missing', 'replaced'):
             raise ObjectReplaced() from None
         raise
-    if version != info.get('read_version'):
+    if recovered:
+        info['read_version'] = version
+    elif version != info.get('read_version'):
         raise ObjectReplaced()
     try:
         source = json.loads(raw)
@@ -52,6 +79,9 @@ def read_input(storage, data):
     try:
         return chat_intake.parse_task(key, raw, inns), None
     except chat_intake.InputRejected as exc:
+        if recovered and exc.category == 'input_gtin':
+            info['invalid_gtin_hash'] = fingerprint(raw)
+        info['context'] = chat_intake.input_context(source, exc.category, inns)
         return source, exc.category
 
 
@@ -116,6 +146,8 @@ class Stop:
             raise ValueError('Unexpected terminal reason')
         row = dict(id=self.event_id, phase='pending', category=category, created=time.time(),
                    facts=validated_facts(facts), context=context)
+        if self.input and category == 'input_gtin' and self.input.get('invalid_gtin_hash'):
+            row['invalid_gtin_hash'] = self.input['invalid_gtin_hash']
         self.storage.write_lock_object(self.guard, canonical(row), None)
         self.resume(self.load())
 
@@ -152,6 +184,10 @@ class Stop:
             # Remain blocked for manual review without an infinite retry loop.
             logging.getLogger(__name__).error('Expired unpublished stop id=%s', self.event_id)
             return
+        if self.input and row.get('invalid_gtin_hash'):
+            guard = OperationState(self.storage, self.config['operation_state_path'], 'normalize-task',
+                                   self.bucket + '/' + self.key, row['invalid_gtin_hash'])
+            guard.confirm_invalid_gtin()
         linked = self._mark('pending', row['category']) == 'created'
         existing = self.storage.read_lock_object(self.message)
         if existing is None and linked:
@@ -197,6 +233,8 @@ class Stop:
             doc.update(document_type='production_task', document_id=name,
                        source_event_id=self.input['id'], source_time=self.input['LastModified'])
             lines = ['Производственное задание не принято.']
+            if not chat_intake.input_enabled(self.input['LastModified']):
+                lines.append('Отказ по старой загрузке. Если задание уже исправлено, повторять выгрузку не нужно.')
             if not ctx.get('restricted'):
                 doc.update(article=ctx['article'], batch=ctx['batch'], gtin=ctx['gtin'])
                 lines.append(f"Артикул {ctx['article']} • Партия {ctx['batch']} • GTIN {ctx['gtin']}")
