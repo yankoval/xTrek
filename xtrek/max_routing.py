@@ -1,4 +1,4 @@
-"""Read-only MAX routing for an immutable equipment task and its pallet labels."""
+"""Read-only MAX routing for equipment tasks, pallet labels and terminal errors."""
 import json
 import os
 import re
@@ -7,6 +7,7 @@ from datetime import datetime
 
 from .max_retry import MaxRetryLater
 
+TASK_BUCKET = "1bf11148-3595-4a07-a089-d460153b7c7a"
 CONFIG_KEY = "config/max-routing.json"
 LEGACY_CHAT = "-72448994566325"
 APPROVED_CHATS = frozenset({LEGACY_CHAT, "-82515704780179", "-72337156083728"})
@@ -18,14 +19,23 @@ def _read(client, bucket, key):
         return json.loads(body.read().decode("utf-8-sig"))
 
 
+def passport_operator(source):
+    passport = source.get("PasportData")
+    operator = passport.get("operator") if isinstance(passport, dict) else None
+    return operator if isinstance(operator, str) else None
+
+
+def routing_cutoff():
+    return os.environ.get("XTREK_MAX_ROUTING_FROM_UTC")
+
+
 def select_chat(config, source):
     default = config["default_chat"]
     operators = config["operators"]
     if default not in APPROVED_CHATS or not isinstance(operators, dict):
         raise ValueError("Invalid MAX routing configuration")
-    passport = source.get("PasportData")
-    operator = passport.get("operator") if isinstance(passport, dict) else None
-    if not isinstance(operator, str) or not operator.strip():
+    operator = passport_operator(source)
+    if not operator or not operator.strip():
         return default
     chat = operators.get(operator.strip(), default)
     if chat not in APPROVED_CHATS:
@@ -35,7 +45,7 @@ def select_chat(config, source):
 
 def route_chat(client, bucket, task_id, ready, *, source=None):
     """Use S3 task readiness, never the later report date or the scanner ID."""
-    cutoff = os.environ.get("XTREK_MAX_ROUTING_FROM_UTC")
+    cutoff = routing_cutoff()
     if not cutoff:
         return LEGACY_CHAT
     try:

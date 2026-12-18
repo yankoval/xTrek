@@ -11,10 +11,10 @@ from html import escape
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from .max_routing import APPROVED_CHATS, LEGACY_CHAT, route_chat
+from .max_routing import APPROVED_CHATS, LEGACY_CHAT, TASK_BUCKET, route_chat
 
 LOG = logging.getLogger(__name__)
-BUCKET = "1bf11148-3595-4a07-a089-d460153b7c7a"
+BUCKET = TASK_BUCKET
 CHAT = LEGACY_CHAT
 PREFIX = "equipment-tasks/"
 HOST = "storage.yandexcloud.net"
