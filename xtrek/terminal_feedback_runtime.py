@@ -133,16 +133,25 @@ def _delivery_route(settings, config, row):
         raise RouteConfigurationError('Shared MAX routing disabled for pending passport event')
 
     import boto3
+    from botocore.exceptions import ClientError
+
     # Local settings supply the MAX transport, not the destination.
     route = select_route(settings, None)
     client = boto3.client('s3', **config['s3_config'])
     report_id = _identifier(context['report_id'])
-    if max_routing.SOURCE_UUID.search(report_id):
+    has_uuid = max_routing.SOURCE_UUID.search(report_id) is not None
+    try:
         # The same timestamp selects the same revision even for a late failure.
         head = client.head_object(Bucket=max_routing.TASK_BUCKET, Key=f'equipment-tasks/{report_id}.json')
         ready = head['LastModified']
-    else:
-        # Existing-code orders have no UUID-linked equipment task.
+        if not has_uuid:
+            # Without a UUID the task publisher cannot resolve a source passport.
+            operator = None
+    except ClientError as exc:
+        # Standalone existing-code orders need not have an equipment task.
+        # A denied or failed lookup is not proof of absence.
+        if has_uuid or exc.response.get('Error', {}).get('Code') not in {'404', 'NoSuchKey', 'NotFound'}:
+            raise
         ready = datetime.fromtimestamp(row['created_at'], timezone.utc)
     route['chat_id'] = max_routing.route_chat(
         client, max_routing.TASK_BUCKET, report_id, ready,

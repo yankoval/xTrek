@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock
 
 import pytest
+from botocore.exceptions import ClientError
 
 from xtrek import max_routing, terminal_feedback_runtime as runtime
 from test_terminal_feedback import settings
@@ -106,13 +107,37 @@ def test_before_cutoff_keeps_legacy_chat(shared, settings):
 def test_existing_code_without_uuid_uses_config_default(shared, settings, monkeypatch):
     monkeypatch.setenv('XTREK_MAX_ROUTING_FROM_UTC', '2000-01-01T00:00:00Z')
     client, rules = shared
+    client.head_object.side_effect = ClientError({'Error': {'Code': '404'}}, 'HeadObject')
     rules['default_chat'] = SECOND
     record(runtime.open_ledger(settings, {}), 'T-SET-04610117636281-202611-d5ffcd13')
     factory = Mock()
     factory.return_value.find.return_value = 'mid.4'
     assert drain(settings, Mock(return_value={'operator': 'A'}), factory) == {'CONFIRMED': 1}
     assert factory.call_args.args[0]['chat_id'] == SECOND
-    client.head_object.assert_not_called()
+    client.head_object.assert_called_once()
+
+
+def test_task_without_source_uuid_keeps_publisher_default_and_revision(shared, settings):
+    client, rules = shared
+    rules['revisions'] = [{'from_utc': (START + timedelta(seconds=1)).isoformat(),
+                           'operators': {'A': SECOND}, 'default_chat': SECOND}]
+    rid = 'T-existing-12345678'
+    record(runtime.open_ledger(settings, {}), rid)
+    factory = Mock()
+    factory.return_value.find.return_value = 'mid.5'
+    assert drain(settings, Mock(return_value={'PasportData': {'operator': 'A'}}), factory) == {'CONFIRMED': 1}
+    assert factory.call_args.args[0]['chat_id'] == max_routing.route_chat(
+        client, max_routing.TASK_BUCKET, rid, START) == DEFAULT
+
+
+@pytest.mark.parametrize('rid,code', [(RID, '404'), ('T-existing-12345678', '403')])
+def test_missing_linked_task_or_access_denial_never_guesses_route(shared, settings, rid, code):
+    client, _ = shared
+    client.head_object.side_effect = ClientError({'Error': {'Code': code}}, 'HeadObject')
+    record(runtime.open_ledger(settings, {}), rid)
+    factory = Mock()
+    assert drain(settings, Mock(return_value={}), factory) == {'HELD_OR_RETRYABLE': 1}
+    factory.assert_not_called()
 
 
 @pytest.mark.parametrize('already_bound', [True, False])
