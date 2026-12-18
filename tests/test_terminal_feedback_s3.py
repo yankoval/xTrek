@@ -10,8 +10,8 @@ from token_lock_store import ProcessLockStore
 from test_terminal_feedback import settings
 from test_equipment_report_prerequisites import router
 from xtrek import terminal_feedback as feedback
-from xtrek import terminal_feedback_runtime as runtime
-from xtrek.terminal_feedback_s3 import S3TerminalLedger
+import legacy_feedback as runtime
+from legacy_feedback import S3TerminalLedger
 from xtrek.terminal_feedback_max import deliver
 
 ROOT = 's3://coordination/terminal-feedback/v1'

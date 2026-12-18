@@ -1,61 +1,39 @@
-"""Explicitly enabled terminal feedback; shared coordination and a separate drain.
-
-No business writes, source discovery, event publication, guard changes or broker
-administration. Shared S3 state supports multiple workers; SQLite remains single-host only.
-"""
-import argparse
+"""Resolve document routes for the shared Celery worker. No sender or journal."""
 import json
-import os
-import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import max_routing
-from .terminal_feedback import TerminalLedger, RouteConfigurationError, select_route, source_stage
+from .terminal_feedback import RouteConfigurationError, select_route
 
 PROTECTED_IDS = {'623c20fa-f90c-4478-aeae-9c6635cedc9f'}
 
 
 def read_settings(path):
-    settings = json.loads(Path(path).read_text())
-    if settings.get('version') != 1:
-        raise ValueError('Unsupported feedback configuration')
+    return validate_settings(json.loads(Path(path).read_text(encoding='utf-8')))
+
+
+def validate_settings(settings):
     if settings.get('enabled') is not True:
         return None
-    for key in ('operator_routes', 'routes', 'production_order_overrides'):
-        if not isinstance(settings.get(key), dict):
-            raise ValueError('Missing feedback mapping')
-    if not isinstance(settings.get('protected_ids'), list):
-        raise ValueError('Explicit protection list required')
-    if settings.get('ledger_backend', 'sqlite') not in {'sqlite', 's3'}:
-        raise ValueError('Unknown feedback ledger backend')
-    if settings.get('ledger_backend') == 's3':
-        if not isinstance(settings.get('ledger_path'), str) or not settings['ledger_path'].startswith('s3://'):
-            raise ValueError('Shared feedback ledger requires S3')
-    elif not Path(settings['ledger_path']).is_absolute():
-        raise ValueError('Feedback ledger must use an absolute persistent path')
+    if settings.get('version') != 2 or 'ledger_path' in settings or 'ledger_backend' in settings:
+        raise ValueError('Migrate historical stops before enabling chat outbox v2')
+    if (not isinstance(settings.get('protected_ids'), list)
+            or not isinstance(settings.get('production_order_overrides'), dict)):
+        raise ValueError('Missing document protection or mapping')
+    if not re.fullmatch(r'[1-9][0-9]{0,19}', settings.get('bot_user_id', '')):
+        raise ValueError('Missing expected MAX bot identity')
+    support = settings.get('input_support_chat', '')
+    if not re.fullmatch(r'-[1-9][0-9]{0,18}', support) or support in max_routing.APPROVED_CHATS:
+        raise ValueError('An isolated input support chat is required')
     return settings
 
 
-def worker_ledger(config, bucket, key):
-    path = config.get('terminal_feedback_config')
-    if not path or bucket != config.get('internal_bucket', '20ab2a0c-2726-4ba1-9c7c-7deae82941ff'):
-        return None
-    settings = read_settings(path)
-    if settings is None or not source_stage(key):
-        return None
-    if any(identity and identity in key for identity in PROTECTED_IDS | set(settings['protected_ids'])):
-        return None
-    return open_ledger(settings, config)
-
-
-def open_ledger(settings, config):
-    if settings.get('ledger_backend') == 's3':
-        from .storage import get_storage
-        from .terminal_feedback_s3 import S3TerminalLedger
-        root = settings['ledger_path']
-        return S3TerminalLedger(get_storage(root, config.get('s3_config')), root)
-    return TerminalLedger(settings['ledger_path'])
+def worker_route(settings):
+    # Reuse the existing worker credentials for the same MAX bot.
+    return {'bot_user_id': settings['bot_user_id'], 'transport': 'max',
+            'token_env': 'XTREK_MAX_PILOT_BOT_TOKEN', 'ca_env': 'XTREK_MAX_PILOT_CA_FILE'}
 
 
 def _read_s3_json(config, path):
@@ -99,6 +77,8 @@ def resolve_order(row, settings, config, read_json=_read_s3_json, *, with_contex
     order_root = config.get('production_orders_path') or root + 'productionOrders/'
     order = read_json(config, order_root.rstrip('/') + '/' + order_id + '.json')
     shared = bool(max_routing.routing_cutoff())
+    if settings.get('version') == 2 and not shared:
+        raise RouteConfigurationError('Missing shared MAX routing cutoff')
     if not shared and not with_context:
         return order_id, order.get('operator')
     report_id = order_id
@@ -124,7 +104,7 @@ def resolve_order(row, settings, config, read_json=_read_s3_json, *, with_contex
     return order_id, operator, context
 
 
-def _delivery_route(settings, config, row):
+def _delivery_route(settings, config, row, *, client=None):
     context = json.loads(row.get('context_json') or '{}')
     operator = json.loads(row['operator_raw'])
     if context.get('routing_source') != 'PasportData.operator':
@@ -136,13 +116,17 @@ def _delivery_route(settings, config, row):
     from botocore.exceptions import ClientError
 
     # Local settings supply the MAX transport, not the destination.
-    route = select_route(settings, None)
-    client = boto3.client('s3', **config['s3_config'])
+    route = worker_route(settings) if settings.get('version') == 2 else select_route(settings, None)
+    if client is None:
+        client = boto3.client('s3', **config['s3_config'])
+    bucket = config.get('input_bucket', max_routing.TASK_BUCKET)
+    prefix = (config.get('event_key_prefix') or '').strip('/')
+    prefix = prefix + '/' if prefix else ''
     report_id = _identifier(context['report_id'])
     has_uuid = max_routing.SOURCE_UUID.search(report_id) is not None
     try:
         # The same timestamp selects the same revision even for a late failure.
-        head = client.head_object(Bucket=max_routing.TASK_BUCKET, Key=f'equipment-tasks/{report_id}.json')
+        head = client.head_object(Bucket=bucket, Key=f'{prefix}equipment-tasks/{report_id}.json')
         ready = head['LastModified']
         if not has_uuid:
             # Without a UUID the task publisher cannot resolve a source passport.
@@ -154,78 +138,6 @@ def _delivery_route(settings, config, row):
             raise
         ready = datetime.fromtimestamp(row['created_at'], timezone.utc)
     route['chat_id'] = max_routing.route_chat(
-        client, max_routing.TASK_BUCKET, report_id, ready,
+        client, bucket, report_id, ready,
         source={'PasportData': {'operator': operator}})
     return route
-
-
-def drain(settings, config, *, transport_factory=None, read_json=_read_s3_json):
-    from .terminal_feedback_max import MaxTerminalTransport, deliver
-    ledger = open_ledger(settings, config)
-    if transport_factory is None:
-        import requests
-
-        def transport_factory(route, row):
-            token = os.environ[route['token_env']]
-            session = requests.Session()
-            session.verify = route.get('ca_file') or True
-            return MaxTerminalTransport(session=session, token=token, route=route,
-                                        created_at=row['created_at'],
-                                        max_history_pages=settings.get('max_history_pages', 100))
-    counts = {}
-    for row in ledger.pending():
-        try:
-            if not row['route_json']:
-                if row['production_order_id'] is None:
-                    order_id, operator, context = resolve_order(row, settings, config, read_json, with_context=True)
-                else:
-                    # Freeze the first resolved source/operator for audit. Route configuration
-                    # can be repaired later without silently changing the source.
-                    order_id, operator = row['production_order_id'], json.loads(row['operator_raw'])
-                    context = json.loads(row.get('context_json') or '{}')
-                # Freeze the exact source before route validation, including a broken default.
-                row = ledger.bind_route(row['event_id'], order_id, operator, None, context=context)
-                if not row['route_json']:
-                    route = _delivery_route(settings, config, row)
-                    row = ledger.bind_route(row['event_id'], row['production_order_id'],
-                                            json.loads(row['operator_raw']), route)
-            if not row['route_json']:
-                state = 'ROUTE_HELD'
-            else:
-                route = json.loads(row['route_json'])
-                state = deliver(ledger, row, transport_factory(route, row))
-        except RouteConfigurationError as error:
-            logging.getLogger(__name__).error('%s; event=%s remains pending', error, row['event_id'])
-            state = 'ROUTE_CONFIGURATION_ERROR'
-        except Exception:
-            # Pending stays durable. Only safe aggregate state leaves this command.
-            state = 'HELD_OR_RETRYABLE'
-        counts[state] = counts.get(state, 0) + 1
-    return counts
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest='command', required=True)
-    initialize = commands.add_parser('init')
-    initialize.add_argument('--ledger', required=True)
-    run = commands.add_parser('drain')
-    run.add_argument('--settings', required=True)
-    args = parser.parse_args()
-    if args.command == 'init':
-        TerminalLedger.initialize(args.ledger)
-        print('Terminal ledger initialized; delivery is not activated')
-    else:
-        settings = read_settings(args.settings)
-        if settings is None:
-            print('DISABLED')
-            return
-        from .config_loader import load_config
-        counts = drain(settings, load_config('suz_worker_config'))
-        print(json.dumps(counts, sort_keys=True))
-        if any(state != 'CONFIRMED' for state in counts):
-            raise SystemExit(2)
-
-
-if __name__ == '__main__':
-    main()

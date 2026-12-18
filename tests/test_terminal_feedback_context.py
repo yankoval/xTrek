@@ -3,8 +3,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from xtrek import terminal_feedback as feedback, terminal_feedback_runtime as runtime
-from xtrek.terminal_feedback_s3 import S3TerminalLedger
+from xtrek import terminal_feedback as feedback
+import legacy_feedback as runtime
+from legacy_feedback import S3TerminalLedger
 from test_terminal_feedback import settings
 from test_terminal_feedback_s3 import Store
 

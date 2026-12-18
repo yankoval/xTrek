@@ -1,18 +1,10 @@
-"""Transport-independent terminal events and single-host, prefork-safe outbox.
-
-Only allowlisted diagnostic facts belong in events; never raw API payloads.
-The SQLite file is provisioned explicitly, on a persistent local filesystem.
-"""
+"""Document failure categories, safe display fields and stable business identities."""
 from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import unicodedata
-from pathlib import Path
-import sqlite3
-import time
 
 from .operation_state import OperationConflict, ReconciliationRequired
 
@@ -145,104 +137,3 @@ def display_value(value, limit=256):
 def message_text(row):
     from .terminal_feedback_messages import compact_message
     return compact_message(row)
-
-
-class TerminalLedger:
-    def __init__(self, path):
-        if not Path(path).is_file():
-            raise RuntimeError('Terminal ledger requires explicit initialization')
-        self.path = str(Path(path).resolve())
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            if db.execute('PRAGMA user_version').fetchone()[0] != 1:
-                raise RuntimeError('Unsupported terminal ledger schema')
-            if 'context_json' not in {r[1] for r in db.execute('PRAGMA table_info(terminal_events)')}:
-                db.execute('ALTER TABLE terminal_events ADD COLUMN context_json TEXT')
-            if 'facts_json' not in {r[1] for r in db.execute('PRAGMA table_info(terminal_events)')}:
-                db.execute('ALTER TABLE terminal_events ADD COLUMN facts_json TEXT')
-            if 'attachment_json' not in {r[1] for r in db.execute('PRAGMA table_info(terminal_events)')}:
-                db.execute('ALTER TABLE terminal_events ADD COLUMN attachment_json TEXT')
-
-    def connect(self):
-        # mode=rw prevents silently replacing a missing ledger after rollback/mount loss.
-        from urllib.parse import quote
-        db = sqlite3.connect('file:' + quote(self.path) + '?mode=rw', uri=True, timeout=30)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA synchronous=EXTRA')
-        return db
-
-    @classmethod
-    def initialize(cls, path):
-        path = str(Path(path).resolve())
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(fd)
-        with sqlite3.connect(path) as db:
-            db.execute('PRAGMA synchronous=EXTRA')
-            db.execute('''CREATE TABLE terminal_events (
-                event_id TEXT PRIMARY KEY, bucket TEXT NOT NULL, source_key TEXT NOT NULL,
-                stage TEXT NOT NULL, category TEXT NOT NULL, terminal_state TEXT NOT NULL,
-                delivery_state TEXT NOT NULL, production_order_id TEXT,
-                operator_raw TEXT, route_json TEXT, message_text TEXT,
-                created_at REAL NOT NULL, message_id TEXT)''')
-            db.execute('PRAGMA user_version=1')
-        return cls(path)
-
-    def get(self, event_id):
-        with self.connect() as db:
-            row = db.execute('SELECT * FROM terminal_events WHERE event_id=?', (event_id,)).fetchone()
-            return dict(row) if row else None
-
-    def record(self, bucket, key, stage, category, *, facts=None):
-        if category not in ACTIONS or stage not in STAGES.values():
-            raise ValueError('Unknown terminal classification')
-        from .terminal_feedback_facts import validated_facts
-        facts = validated_facts(facts)
-        event_id = event_identity(bucket, key)
-        with self.connect() as db:
-            db.execute('''INSERT OR IGNORE INTO terminal_events
-                (event_id,bucket,source_key,stage,category,terminal_state,delivery_state,created_at,facts_json)
-                VALUES (?,?,?,?,?,'RECONCILIATION_REQUIRED','ROUTE_PENDING',?,?)''',
-                       (event_id, bucket, key, stage, category, time.time(), json.dumps(facts) if facts else None))
-        return self.get(event_id)
-
-    def pending(self):
-        with self.connect() as db:
-            return [dict(row) for row in db.execute(
-                "SELECT * FROM terminal_events WHERE delivery_state != 'CONFIRMED' ORDER BY created_at")]
-
-    def bind_route(self, event_id, production_order_id, operator, route, context=None):
-        with self.connect() as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = dict(db.execute('SELECT * FROM terminal_events WHERE event_id=?', (event_id,)).fetchone())
-            if row['route_json'] is not None:
-                return row  # Frozen destination/body survive configuration/source changes.
-            if (row['production_order_id'] is not None
-                    and (row['production_order_id'] != production_order_id
-                         or row['operator_raw'] != json.dumps(operator, ensure_ascii=False))):
-                return row  # A concurrent resolver cannot replace the first audit snapshot.
-            row.update(production_order_id=production_order_id)
-            row['context_json'] = row.get('context_json') or json.dumps(context or {}, ensure_ascii=False)
-            from .terminal_feedback_messages import make_attachment
-            attachment = make_attachment(row) if route else None
-            body = message_text(row) if route else None
-            db.execute('''UPDATE terminal_events SET production_order_id=?,operator_raw=?,
-                route_json=?,message_text=?,delivery_state=?,context_json=?,attachment_json=? WHERE event_id=?''',
-                (production_order_id, json.dumps(operator, ensure_ascii=False),
-                 json.dumps(route, sort_keys=True) if route else None, body,
-                 'READY' if route else 'ROUTE_HELD', row['context_json'],
-                 json.dumps(attachment, ensure_ascii=False) if attachment else None, event_id))
-        return self.get(event_id)
-
-    def claim_post(self, event_id):
-        # Commit reservation BEFORE POST; only one prefork process can win.
-        with self.connect() as db:
-            return db.execute("UPDATE terminal_events SET delivery_state='POST_STARTED' "
-                              "WHERE event_id=? AND delivery_state='READY'", (event_id,)).rowcount == 1
-
-    def confirmed(self, event_id, message_id):
-        if not message_id:
-            raise ValueError('GET must prove a message ID')
-        with self.connect() as db:
-            db.execute("UPDATE terminal_events SET delivery_state='CONFIRMED',message_id=? WHERE event_id=?",
-                       (message_id, event_id))

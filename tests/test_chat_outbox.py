@@ -22,6 +22,7 @@ from test_equipment_report_prerequisites import router
 NOW = datetime(2026, 12, 18, 10, 20, 41, 763000, timezone.utc)
 KEY = 'Задания/12345678-1234-4123-8123-123456789abc.json'
 CHAT = max_routing.LEGACY_CHAT
+SUPPORT = '-12345678901'
 MID = 'mid.demo'
 RAW = {'Gtin': '46X', 'PasportData': {'operator': 'Alice', 'Manufacturer_inn': '1234567890'},
        'Quantity': 1, 'Article': 'art', 'secret': 'not-for-chat'}
@@ -86,10 +87,8 @@ def case(monkeypatch, tmp_path):
                  'XTREK_MAX_ROUTING_FROM_UTC': '2026-12-17T10:00:00Z',
                  'XTREK_CHAT_HMAC_KEY': 'offline-' * 6, 'XTREK_LOCAL_ALLOWED_INNS': '1234567890'}.items():
         monkeypatch.setenv(k, v)
-    settings = dict(enabled=True, version=1, default_route='default', ledger_backend='s3',
-                    ledger_path='s3://state/old', operator_routes={}, input_support_chat=CHAT,
-                    production_order_overrides={}, protected_ids=[],
-                    routes={'default': dict(transport='max', chat_id=CHAT, token_env='TOKEN', bot_user_id='42')})
+    settings = dict(enabled=True, version=2, input_support_chat=SUPPORT, bot_user_id='42',
+                    production_order_overrides={}, protected_ids=[])
     cfg = tmp_path / 'config.json'
     cfg.write_text(json.dumps(settings))
     config = dict(input_bucket='input-bucket', internal_bucket='internal-bucket',
@@ -259,17 +258,15 @@ def test_real_celery_no_business_replay(case, router, monkeypatch):
     business.assert_not_called()
 
 
-def test_internal_report_fence_and_legacy_priority(case, router, monkeypatch):
+def test_internal_report_fence_without_legacy_ledger(case, router, monkeypatch):
     cfg, storage, stop, data = case
     tasks, task, _ = router
     tasks.config.update(cfg)
-    legacy = MagicMock()
-    legacy.get.return_value = None
-    monkeypatch.setattr(tasks, 'worker_ledger', lambda *a: legacy)
     monkeypatch.setattr(tasks, 'report_completed', lambda *a: False)
     monkeypatch.setattr(chat_outbox, 'get_storage', lambda *a: storage)
     monkeypatch.setattr(chat_outbox, 'resolve_order', lambda *a, **kw:
                         ('order', 'Alice', dict(report_id='order', article='Art', batch='B')))
+    monkeypatch.setattr(chat_outbox, '_delivery_route', lambda *a, **kw: {'chat_id': CHAT, 'bot_user_id': '42'})
     exc = TerminalBusinessError('do not publish')
     exc.category = 'empty_report'
     business = MagicMock(side_effect=exc)
@@ -279,17 +276,12 @@ def test_internal_report_fence_and_legacy_priority(case, router, monkeypatch):
     for _ in range(2):
         assert isinstance(task.apply(args=[event]).result, TerminalRecorded)
     business.assert_called_once()
-    legacy.record.assert_not_called()
+    assert all('/old/' not in path for path in storage.objects)
     tags = storage.tags[event['bucket'], event['key']]
     assert tags['check'] == 'empty_report' and tags['keep'] == 'value'
     message = 's3://input-bucket/outbox/' + tags['outbox'].split(':')[1] + '.json'
     assert 'Отчёт пуст' in storage.objects[message][0]
     assert 'do not publish' not in storage.objects[message][0]
-    legacy.get.return_value = dict(stage='report-validation', category='empty_report')
-    monkeypatch.setattr(tasks, '_write_report_stop_check', MagicMock())
-    monkeypatch.setattr(chat_outbox, 'document', MagicMock(side_effect=AssertionError()))
-    assert isinstance(task.apply(args=[event]).result, TerminalRecorded)
-    tasks._write_report_stop_check.assert_called_once()
 
 
 def test_versioned_tags_and_replaced_document(case, monkeypatch):
@@ -334,10 +326,10 @@ def test_support_only_rejection_and_missing_route(case):
     with pytest.raises(RuntimeError, match='approved'):
         stop.record('input_inn', context=chat_intake.input_context(RAW, 'input_inn'))
     assert stop.message not in storage.objects
-    stop.settings['input_support_chat'] = CHAT
+    stop.settings['input_support_chat'] = SUPPORT
     stop.resume(stop.load())
-    doc = delivery.verify(storage.objects[stop.message][0], stop.event_id)
-    assert doc['chat_id'] == CHAT and 'article' not in doc and '46X' not in doc['text']
+    doc = delivery.verify(storage.objects[stop.message][0], stop.event_id, stop.settings)
+    assert doc['chat_id'] == SUPPORT and 'article' not in doc and '46X' not in doc['text']
 
 
 def test_crash_after_claim_or_lost_response_never_allows_second_post(case, monkeypatch):
@@ -408,7 +400,7 @@ def test_retry_holds_business_while_tags_are_unavailable(case, router, monkeypat
         scoped.setattr(storage, 'get_object_tagging', MagicMock(side_effect=OSError()))
         assert task.apply(args=[data]).state == 'RETRY'
     kwargs = retry.call_args.kwargs['kwargs']
-    assert kwargs['data']['outbox_only'] and kwargs['terminal_failure'] == 'input_gtin'
+    assert kwargs['data']['input_context'] == data['input_event']['context'] and kwargs['terminal_failure'] == 'input_gtin'
     assert isinstance(task.apply(kwargs=kwargs).result, TerminalRecorded)
     business.assert_not_called()
     assert stop.load()[0]['phase'] == 'blocked'
@@ -451,7 +443,8 @@ def test_real_transport_confirms_only_after_history(case, monkeypatch):
     doc = delivery.verify(storage.objects[stop.message][0], stop.event_id)
     session = MagicMock()
     session.__enter__.return_value = session
-    monkeypatch.setenv('TOKEN', 'offline-only')
+    monkeypatch.setenv('XTREK_MAX_PILOT_BOT_TOKEN', 'offline-only')
+    monkeypatch.setenv('XTREK_MAX_PILOT_CA_FILE', '/offline/ca.pem')
     monkeypatch.setattr(requests, 'Session', lambda: session)
     message = {'sender': {'user_id': 42}, 'recipient': {'chat_id': CHAT},
                'timestamp': int(time.time() * 1000), 'body': {'text': doc['text'], 'mid': MID}}
@@ -465,17 +458,15 @@ def test_real_transport_confirms_only_after_history(case, monkeypatch):
 
 
 def test_pausing_outbox_cannot_unlock_existing_report(case, monkeypatch):
-    from xtrek.terminal_feedback_s3 import S3TerminalLedger
     from xtrek.terminal_feedback import event_identity as report_identity
     cfg, storage, stop, data = case
     key = 'equipment-reports/test.json'
     event = {'bucket': 'internal-bucket', 'key': key}
-    ledger = S3TerminalLedger(storage, 's3://state/old')
     guard = delivery.guard_path(cfg, report_identity(event['bucket'], key))
     storage.write_lock_object(guard, '{"phase":"blocked"}', None)
     for value in ('0', ''):
         monkeypatch.setenv('XTREK_OUTBOX_ENABLED', value)
-        with pytest.raises(TerminalRecorded):
-            chat_outbox.document(cfg, event, key, ledger)
-        with pytest.raises(RuntimeError, match='Versioned input'):
-            chat_outbox.document(cfg, data, KEY, None)
+        with pytest.raises(RuntimeError, match='paused'):
+            chat_outbox.document(cfg, event, key)
+        with pytest.raises(RuntimeError, match='paused'):
+            chat_outbox.document(cfg, data, KEY)

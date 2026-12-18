@@ -77,8 +77,8 @@ from xtrek.suz_api_models import (
 )
 from .operation_state import guarded, OperationConflict, ReconciliationRequired
 from .terminal_feedback import (TerminalBusinessError, TerminalRecorded, WorkflowPending, classify,
-                                event_identity, source_stage)
-from .terminal_feedback_runtime import worker_ledger
+                                source_stage)
+from .chat_outbox import document as open_document
 from .equipment_progress import applied_checkpoint, report_completed
 
 # 2. Настройки доступа
@@ -1149,7 +1149,7 @@ def _retry_terminal_persistence(task, data, category, facts=None):
         kwargs['terminal_facts'] = facts
     try:
         raise task.retry(args=(), kwargs=kwargs,
-                         exc=RuntimeError('Terminal ledger unavailable'), countdown=60,
+                         exc=RuntimeError('Document stop unavailable'), countdown=60,
                          max_retries=None)
     except Retry:
         raise
@@ -1232,36 +1232,23 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
             return 'Skipped: non-message outbox object'
         return _deliver_chat_event(self, key)
 
-    # Existing ledger entries retain their original owner, including POST_STARTED.
-    stop = None
-    recorded = None
     try:
-        feedback_ledger = worker_ledger(config, bucket, key)
-        recorded = feedback_ledger and feedback_ledger.get(event_identity(bucket, data['key']))
-        if not recorded:
-            stop = chat_outbox.document(config, data, key, feedback_ledger)
-            if stop:
-                saved = stop.load()
-                if saved:
-                    stop.resume(saved)
-                    recorded = saved[0]
-                elif terminal_failure is not None:
-                    stop.record(terminal_failure, terminal_facts, data.get('input_context'))
-                    recorded = True
-            elif terminal_failure is not None:
-                if feedback_ledger is None or data.get('outbox_only'):
-                    raise RuntimeError('Terminal persistence requires original producer')
-                recorded = feedback_ledger.record(bucket, data['key'], source_stage(key),
-                                                  terminal_failure, facts=terminal_facts)
-        if recorded and not stop:
-            _write_report_stop_check(bucket, data['key'], recorded['stage'], recorded['category'])
+        stop = open_document(config, data, key)
+        if stop:
+            saved = stop.load()
+            if saved:
+                stop.resume(saved)
+                raise TerminalRecorded('Document processing requires reconciliation')
+        if terminal_failure is not None:
+            if not stop:
+                raise RuntimeError('Stop persistence unavailable')
+            stop.record(terminal_failure, terminal_facts, data.get('input_context'))
+            raise TerminalRecorded('Document processing requires reconciliation')
     except TerminalRecorded:
         raise
     except Exception as exc:
         logging.getLogger(__name__).warning('Document stop check deferred error=%s', type(exc).__name__)
         return _retry_terminal_persistence(self, data, terminal_failure, terminal_facts)
-    if recorded:
-        raise TerminalRecorded('Document processing requires reconciliation')
     source = None
     print(f"\n[ROUTER] Новое событие S3: {full_key}")
 
@@ -1409,17 +1396,9 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
             except Exception as exc:
                 logging.getLogger(__name__).warning('Outbox publication held id=%s error=%s',
                                                     stop.event_id, type(exc).__name__)
-                intent = dict(data, outbox_only=True, input_context=context)
+                intent = dict(data, input_context=context) if context is not None else data
                 return _retry_terminal_persistence(self, intent, category, facts)
             raise TerminalRecorded('Document processing requires reconciliation') from None
-        if category and feedback_ledger:
-            try:
-                recorded = feedback_ledger.record(bucket, data['key'], source_stage(key), category,
-                                                  facts=getattr(e, 'feedback_facts', None))
-                _write_report_stop_check(bucket, data['key'], recorded['stage'], recorded['category'])
-            except Exception:
-                return _retry_terminal_persistence(self, data, category, getattr(e, 'feedback_facts', None))
-            raise TerminalRecorded('Equipment processing requires reconciliation') from None
         if category:
             _write_report_stop_check(bucket, data['key'], source_stage(key), category)
         print(f"[ERROR] Processing failed: {type(e).__name__}")

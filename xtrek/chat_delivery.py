@@ -9,10 +9,9 @@ import time
 from . import max_routing
 from .chat_intake import MESSAGE_KEY, enabled, instant
 from .max_retry import MaxRetryLater
-from .terminal_feedback import select_route
 from .terminal_feedback_max import MaxTerminalTransport, deliver
 from .terminal_feedback_messages import frozen_attachment, MAX_MESSAGE_LENGTH
-from .terminal_feedback_runtime import read_settings
+from .terminal_feedback_runtime import read_settings, worker_route
 
 TTL = 7 * 86400
 SCHEMA = 'xtrek.chat-message.v1'
@@ -55,7 +54,19 @@ def signed(message):
     return canonical(dict(message, signature=signature(message)))
 
 
-def verify(raw, event_id):
+def allowed_recipient(doc, settings):
+    chat = doc.get('chat_id')
+    if doc.get('audience') == 'input_support':
+        return (doc.get('document_type') == 'production_task'
+                and doc.get('category') in {'input_format', 'input_schema', 'input_inn', 'input_direct'}
+                and not {'article', 'batch', 'gtin', 'attachment'}.intersection(doc)
+                and isinstance(chat, str) and chat == settings.get('input_support_chat')
+                and chat not in max_routing.APPROVED_CHATS)
+    return ('audience' not in doc and isinstance(chat, str)
+            and chat in max_routing.APPROVED_CHATS)
+
+
+def verify(raw, event_id, settings=None):
     try:
         doc = json.loads(raw)
     except (ValueError, RecursionError):
@@ -66,7 +77,7 @@ def verify(raw, event_id):
     if (not isinstance(mac, str) or not re.fullmatch('[0-9a-f]{64}', mac)
             or doc.get('id') != event_id or doc.get('schema') != SCHEMA
             or doc.get('kind') != 'document_rejected'
-            or not isinstance(doc.get('chat_id'), str) or doc['chat_id'] not in max_routing.APPROVED_CHATS
+            or not allowed_recipient(doc, settings or {})
             or not isinstance(doc.get('text'), str) or not 0 < len(doc['text']) <= MAX_MESSAGE_LENGTH):
         raise InvalidMessage('Untrusted chat message')
     try:
@@ -142,6 +153,9 @@ class TaggedMessage:
         return dict(self.base, delivery_state=tags['max_status'].upper(), message_id=tags.get('max_mid'))
 
     def claim_post(self, event_id):
+        # Signed restriction survives even an erroneous tag reset during migration.
+        if self.doc.get('get_only'):
+            return False
         tags = self._tags(event_id)
         if tags['max_status'] != 'pending' or not 0 <= current_age(self.doc) < TTL:
             return False
@@ -175,12 +189,12 @@ def send_one(config, key, *, storage=None, transport_factory=None):
     stored = storage.read_lock_object(path)
     if stored is None:
         return 'MISSING'
-    doc = verify(stored[0], match[1])
+    doc = verify(stored[0], match[1], settings)
     if current_age(doc) >= TTL:
         return 'EXPIRED'
     if current_age(doc) < 0:
         raise MaxRetryLater(60)
-    route = select_route(settings, None)
+    route = worker_route(settings)
     if route['bot_user_id'] != doc['bot_user_id']:
         raise MaxRetryLater(120, 'Bot identity changed')
     route['chat_id'] = doc['chat_id']
@@ -199,7 +213,9 @@ def send_one(config, key, *, storage=None, transport_factory=None):
     else:
         import requests
         with requests.Session() as session:
-            session.verify = route.get('ca_file') or True
+            session.verify = os.environ[route['ca_env']]
+            if not session.verify or not os.environ.get(route['token_env']):
+                raise MaxRetryLater(60, 'Worker MAX credentials unavailable')
             transport = MaxTerminalTransport(session=session, token=os.environ[route['token_env']],
                                              route=route, created_at=instant(doc['created_at']).timestamp(),
                                              max_history_pages=settings.get('max_history_pages', 100))

@@ -5,7 +5,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from xtrek import terminal_feedback as feedback, terminal_feedback_runtime as runtime
+from xtrek import terminal_feedback as feedback
+from legacy_feedback import TerminalLedger
+import legacy_feedback as runtime
 from test_equipment_report_prerequisites import router
 from test_terminal_feedback import settings
 from test_terminal_feedback_s3 import Store
@@ -39,7 +41,7 @@ def test_explicit_not_found_sscc_allows_utilisation(
     create.assert_called_once()
     send.assert_called_once()
     blocked.assert_not_called()
-    assert not feedback.TerminalLedger(settings['ledger_path']).pending()
+    assert not TerminalLedger(settings['ledger_path']).pending()
     assert responses == original  # Normalization does not mutate API payloads.
     scenario[2].set_tags.assert_called_with('s3://internal-bucket/' + KEY, {'check': ''})
 
@@ -69,7 +71,7 @@ def test_unproven_not_found_remains_pending(
         responses.insert(0 if defect == 'duplicate_first' else len(responses), other)
     tasks, task, _, blocked = wire_review_router(scenario, router, settings, tmp_path, monkeypatch)
     assert task.apply(args=[{'bucket': 'internal-bucket', 'key': KEY}]).state == 'RETRY'
-    assert not feedback.TerminalLedger(settings['ledger_path']).pending()
+    assert not TerminalLedger(settings['ledger_path']).pending()
     blocked.assert_not_called()
 
 
@@ -90,7 +92,7 @@ def test_explicit_missing_product_stops_report(scenario, router, settings, tmp_p
     child.update(missing_code_response(code))
     tasks, task, _, blocked = wire_review_router(scenario, router, settings, tmp_path, monkeypatch)
     assert isinstance(task.apply(args=[{'bucket': 'internal-bucket', 'key': KEY}]).result, feedback.TerminalRecorded)
-    assert len(feedback.TerminalLedger(settings['ledger_path']).pending()) == 1
+    assert len(TerminalLedger(settings['ledger_path']).pending()) == 1
     blocked.assert_not_called()
 
 

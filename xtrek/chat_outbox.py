@@ -7,15 +7,14 @@ import os
 import time
 
 from . import chat_intake, max_routing
-from .chat_delivery import (SCHEMA, TTL, canonical, guard_path, path_for, settings_for, signed,
+from .chat_delivery import (SCHEMA, TTL, allowed_recipient, canonical, guard_path, path_for, signed,
                             strict_tags, update_tags, verify)
 from .operation_state import OperationBusy
 from .storage import get_storage
-from .terminal_feedback import ACTIONS, display_value, event_identity, select_route, source_stage
+from .terminal_feedback import ACTIONS, display_value, event_identity, source_stage
 from .terminal_feedback_facts import validated_facts
 from .terminal_feedback_messages import compact_message, make_attachment
-from .terminal_feedback_runtime import PROTECTED_IDS, _delivery_route, resolve_order
-from .terminal_feedback_s3 import S3TerminalLedger
+from .terminal_feedback_runtime import PROTECTED_IDS, _delivery_route, read_settings, resolve_order, worker_route
 
 
 def input_identity(source_id):
@@ -56,38 +55,29 @@ def read_input(storage, data):
         return source, exc.category
 
 
-def document(config, data, relative, legacy):
-    """Existing legacy entries are checked by the caller before enabling a new producer."""
-    if not chat_intake.enabled():
-        if 'input_event' in data:
-            raise RuntimeError('Versioned input requires enabled outbox')
-        # Pausing the new producer cannot release historic business stops.
-        root = config.get('operation_state_path') or ''
-        if isinstance(legacy, S3TerminalLedger) and root.startswith('s3://'):
-            path = guard_path(config, event_identity(data['bucket'], data['key']))
-            if legacy.storage.read_lock_object(path):
-                from .terminal_feedback import TerminalRecorded
-                raise TerminalRecorded('Outbox stop retained during pause')
-        return None
+def document(config, data, relative):
+    """Only the shared operation stop can gate document processing."""
+    from .s3_poller import INTERNAL_BUCKET, event_identity as source_identity
     entry = data.get('input_event')
     if entry is not None:
         if (data['bucket'] != config.get('input_bucket', max_routing.TASK_BUCKET)
-                or not relative.startswith('Задания/')):
+                or not relative.startswith('Задания/')
+                or source_identity(data['bucket'], data['key'], entry, ()) != entry['id']):
             raise ValueError('Invalid versioned source')
-        from .s3_poller import event_identity as source_identity
-        if source_identity(data['bucket'], data['key'], entry, ()) != entry['id']:
-            raise ValueError('Mismatched input identity')
-    elif legacy is None:
-        from .s3_poller import INTERNAL_BUCKET
-        if not source_stage(relative) or data['bucket'] != config.get('internal_bucket', INTERNAL_BUCKET):
-            return None
-    settings = settings_for(config)
-    if settings.get('ledger_backend') != 's3':
-        raise RuntimeError('Distributed cutover requires shared legacy fences')
+    elif not source_stage(relative) or data['bucket'] != config.get('internal_bucket', INTERNAL_BUCKET):
+        return None
+    path = config.get('terminal_feedback_config')
+    if not path and not chat_intake.enabled() and entry is None:
+        return None
+    settings = read_settings(path) if path else None
+    if not settings and not chat_intake.enabled() and entry is None:
+        if config.get('operation_state_path', '').startswith('s3://') and path:
+            raise RuntimeError('Paused feedback requires active stop protection')
+        return None
+    if not settings or not chat_intake.enabled():
+        raise RuntimeError('Outbox paused or unconfigured')
     if any(v and v in data['key'] for v in PROTECTED_IDS | set(settings['protected_ids'])):
         return None
-    if entry is None and legacy is None:
-        raise RuntimeError('Cannot verify historic terminal stops')
     return Stop(config, settings, data, relative)
 
 
@@ -176,7 +166,7 @@ class Stop:
             existing = self.storage.read_lock_object(self.message)
         if not existing:
             raise OperationBusy('Outbox publication not visible')
-        winner = verify(existing[0], self.event_id)
+        winner = verify(existing[0], self.event_id, self.settings)
         if (winner['category'] != row['category']
                 or winner['created_at'] != datetime.fromtimestamp(row['created'], timezone.utc).isoformat()):
             raise ValueError('Outbox identity conflict')
@@ -192,8 +182,9 @@ class Stop:
                    created_at=datetime.fromtimestamp(created, timezone.utc).isoformat())
         if self.input:
             ctx = stop['context'] or {'restricted': True}
-            route = select_route(self.settings, None)
+            route = worker_route(self.settings)
             if ctx.get('restricted'):
+                doc['audience'] = 'input_support'
                 route['chat_id'] = self.settings.get('input_support_chat')
             else:
                 if not max_routing.routing_cutoff():
@@ -219,11 +210,11 @@ class Stop:
             order_id, operator, ctx = resolve_order(row, self.settings, self.config, with_context=True)
             row.update(production_order_id=order_id, operator_raw=canonical(operator),
                        context_json=canonical(ctx))
-            route = _delivery_route(self.settings, self.config, row)
+            route = _delivery_route(self.settings, self.config, row, client=self.storage.s3)
             doc.update(document_type=row['stage'], document_id=display_value(ctx['report_id'], 1500),
                        article=display_value(ctx['article'], 80), batch=display_value(ctx['batch'], 80),
                        text=compact_message(row), attachment=make_attachment(row))
-        if route['chat_id'] not in max_routing.APPROVED_CHATS:
-            raise RuntimeError('No approved chat for source')
         doc.update(chat_id=route['chat_id'], bot_user_id=route['bot_user_id'])
+        if not allowed_recipient(doc, self.settings):
+            raise RuntimeError('No approved chat for source')
         return doc

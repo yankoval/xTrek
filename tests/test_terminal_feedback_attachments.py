@@ -6,9 +6,10 @@ from unittest.mock import MagicMock
 import pytest
 
 from xtrek import terminal_feedback as feedback
+from legacy_feedback import TerminalLedger
 from xtrek.terminal_feedback_messages import make_attachment, compact_message, frozen_attachment
 from xtrek.terminal_feedback_max import MaxTerminalTransport, deliver, DeliveryUncertain, MAX_API
-from xtrek.terminal_feedback_s3 import S3TerminalLedger
+from legacy_feedback import S3TerminalLedger
 from test_terminal_feedback import settings
 from test_terminal_feedback_s3 import Store
 
@@ -75,7 +76,7 @@ def test_attachment_lists_problem_boxes_without_ready_boxes():
 
 
 def prepared(tmp_path,settings,backend='sqlite'):
-    ledger=(feedback.TerminalLedger(settings['ledger_path']) if backend=='sqlite'
+    ledger=(TerminalLedger(settings['ledger_path']) if backend=='sqlite'
             else S3TerminalLedger(Store(str(tmp_path/'s3.db')),'s3://bucket/events'))
     row=ledger.record('bucket','equipment-reports/T.json','report-validation','report_aggregate_conflict',facts=facts_for(11))
     return ledger,ledger.bind_route(row['event_id'],'T','Alice',settings['routes']['line-a'])
@@ -181,7 +182,7 @@ def test_old_frozen_message_does_not_gain_attachment(tmp_path, settings, backend
         with ledger.connect() as db:
             db.execute('UPDATE terminal_events SET message_text=?', (legacy_text,))
             db.execute('ALTER TABLE terminal_events DROP COLUMN attachment_json')
-        ledger = feedback.TerminalLedger(settings['ledger_path'])
+        ledger = TerminalLedger(settings['ledger_path'])
     else:
         def old_format(event):
             event.pop('attachment_json')
