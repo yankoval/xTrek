@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -27,7 +28,9 @@ def handler(event, context):
         if not isinstance(bucket, str) or not isinstance(key, str):
             raise ValueError('Invalid object reference')
         # Object IDs are already object keys; do not URL-decode or replace '+'.
-        if any(key.startswith(p) for p in routes.get(bucket, [])) and not key.endswith('/'):
+        if any(key.startswith(p) and (not p.endswith('outbox/') or
+                                     re.fullmatch(r'[0-9a-f]{64}\.json', key[len(p):]))
+               for p in routes.get(bucket, [])) and not key.endswith('/'):
             items.append({'bucket': bucket, 'key': key})
     if not items:
         return {'statusCode': 200}

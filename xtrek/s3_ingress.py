@@ -16,7 +16,8 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .s3_poller import (EventLedger, INPUT_BUCKET, INTERNAL_BUCKET, configured_routes,
+from . import chat_intake
+from .s3_poller import (input_envelope, EventLedger, INPUT_BUCKET, INTERNAL_BUCKET, configured_routes,
                         eligible_object, event_identity, source_inn_allowed)
 
 LOG = logging.getLogger(__name__)
@@ -68,7 +69,7 @@ class Intake:
         self.allowed_inns = frozenset(x.strip() for x in env.get('XTREK_LOCAL_ALLOWED_INNS', '').split(',') if x.strip())
         if not self.allowed_inns:
             raise ValueError('Explicit signer allowlist required')
-        supported = configured_routes(self.input_bucket, env.get('XTREK_S3_INTERNAL_BUCKET', INTERNAL_BUCKET), self.prefix)
+        supported = configured_routes(self.input_bucket, env.get('XTREK_S3_INTERNAL_BUCKET', INTERNAL_BUCKET), self.prefix, env=env)
         self.routes = json.loads(env['XTREK_S3_INGRESS_ROUTES_JSON'])
         if not isinstance(self.routes, dict) or not self.routes:
             raise ValueError('Explicit ingress routes required')
@@ -98,7 +99,8 @@ class Intake:
         try:
             for item in items:
                 bucket, key = item['bucket'], item['key']
-                if not any(key.startswith(p) for p in self.routes.get(bucket, [])) or key.endswith('/'):
+                if (not any(key.startswith(p) for p in self.routes.get(bucket, [])) or key.endswith('/')
+                        or chat_intake.ignored_key(key, self.prefix, self.env)):
                     counts['ignored'] += 1
                     continue
                 obj = self._metadata(bucket, key)
@@ -106,11 +108,12 @@ class Intake:
                     counts['ignored'] += 1
                     continue
                 eid = event_identity(bucket, key, obj, ())
+                envelope = input_envelope(bucket, key, obj, self.prefix, self.input_bucket, self.env)
                 if ledger.known(eid):
                     counts['known'] += 1
                 elif source_inn_allowed(self.s3, bucket, key, obj, input_bucket=self.input_bucket,
-                                        event_prefix=self.prefix, allowed_inns=self.allowed_inns):
-                    counts['registered' if ledger.enqueue(eid, bucket, key) else 'known'] += 1
+                                        event_prefix=self.prefix, allowed_inns=self.allowed_inns, envelope=envelope):
+                    counts['registered' if ledger.enqueue(eid, bucket, key, **({'source': envelope} if envelope else {})) else 'known'] += 1
                 else:
                     counts['ignored'] += 1
         finally:

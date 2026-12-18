@@ -7,7 +7,8 @@ import pytest
 from celery.exceptions import Retry
 
 from xtrek import equipment_progress as progress, operation_state, utils
-from xtrek import terminal_feedback as feedback, terminal_feedback_runtime as runtime
+from xtrek import terminal_feedback as feedback
+import legacy_feedback as runtime
 from test_equipment_report_prerequisites import router
 from test_terminal_feedback import settings, enable
 from test_terminal_feedback_s3 import Store

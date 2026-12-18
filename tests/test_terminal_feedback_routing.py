@@ -7,7 +7,8 @@ from unittest.mock import Mock
 import pytest
 from botocore.exceptions import ClientError
 
-from xtrek import max_routing, terminal_feedback_runtime as runtime
+from xtrek import max_routing
+import legacy_feedback as runtime
 from test_terminal_feedback import settings
 from test_terminal_feedback_s3 import Store
 

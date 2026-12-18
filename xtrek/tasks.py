@@ -8,6 +8,9 @@ from celery.exceptions import Reject, Retry
 from celery.signals import task_postrun, task_prerun, worker_ready
 from kombu import Queue
 from xtrek import max_queue_pilot as max_pilot
+from . import chat_intake, chat_delivery, chat_outbox
+from .max_retry import MaxRetryLater
+from .s3_poller import ObjectReplaced
 from xtrek.cis_sequence import REQUESTS as CIS_REQUESTS, SEQUENCE_TASK_ID, Sequence as CisSequence
 from urllib.parse import quote, urlparse
 
@@ -17,7 +20,7 @@ from xtrek.sign import DocumentSigner
 from xtrek.tokens import TokenProcessor
 from xtrek.storage import get_storage, save_report_progress
 from xtrek.create_emission_task_sample import (
-    process_incoming_task, 
+    process_incoming_task, preflight_product,
     create_equipment_aggregation_task, 
     is_unlimited_equipment_quantity,
     create_emission_task, 
@@ -74,8 +77,8 @@ from xtrek.suz_api_models import (
 )
 from .operation_state import guarded, OperationConflict, ReconciliationRequired
 from .terminal_feedback import (TerminalBusinessError, TerminalRecorded, WorkflowPending, classify,
-                                event_identity, source_stage)
-from .terminal_feedback_runtime import worker_ledger
+                                source_stage)
+from .chat_outbox import document as open_document
 from .equipment_progress import applied_checkpoint, report_completed
 
 # 2. Настройки доступа
@@ -425,11 +428,16 @@ def logic_update_cis_information_change(full_key):
     return result
 
 
-def logic_create_order(full_key, source_data=None):
+def logic_create_order(full_key, source_data=None, *, versioned=False):
     group, contact = PRODUCT_GROUP, CONTACT_PERSON
     print(f"[LOGIC-0] Запуск создания заказа для: {full_key}")
     
-    production_order_id = process_incoming_task(s3_full_key=full_key)
+    if versioned:
+        product = preflight_product(full_key, source_data, config)
+        production_order_id = process_incoming_task(s3_full_key=full_key, prepared_product=product,
+                                                    expected_source=source_data)
+    else:
+        production_order_id = process_incoming_task(s3_full_key=full_key)
     if not production_order_id:
         return "No production_order_id created"
 
@@ -1141,7 +1149,7 @@ def _retry_terminal_persistence(task, data, category, facts=None):
         kwargs['terminal_facts'] = facts
     try:
         raise task.retry(args=(), kwargs=kwargs,
-                         exc=RuntimeError('Terminal ledger unavailable'), countdown=60,
+                         exc=RuntimeError('Document stop unavailable'), countdown=60,
                          max_retries=None)
     except Retry:
         raise
@@ -1158,6 +1166,31 @@ def _write_report_stop_check(bucket, key, stage, category):
         tag = 'true-api-403-forbidden' if category == 'report_access_denied' else category
         path = f's3://{bucket}/{key}'
         get_storage(path, config.get('s3_config')).set_tags(path, {'check': tag})
+
+
+def _deliver_chat_event(task, key):
+    # This branch never enters business routing, including on delivery failure.
+    try:
+        result = chat_delivery.send_one(config, key)
+        if result == 'MISSING' and getattr(task.request, 'retries', 0) < 3:
+            raise MaxRetryLater(15)
+        if result in ('MISSING', 'EXPIRED'):
+            logging.getLogger(__name__).error('Chat delivery %s key=%s', result, key)
+        return result
+    except (chat_delivery.InvalidMessage, UnicodeDecodeError):
+        logging.getLogger(__name__).error('Rejected untrusted chat object key=%s', key)
+        return 'INVALID'
+    except MaxRetryLater as exc:
+        delay = exc.retry_after
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Chat delivery held key=%s error=%s', key, type(exc).__name__)
+        delay = min(300, 10 * 2 ** min(getattr(task.request, 'retries', 0), 5))
+    try:
+        raise task.retry(exc=RuntimeError('Chat delivery deferred'), countdown=delay, max_retries=None)
+    except Retry:
+        raise
+    except Exception:
+        raise Reject('Chat retry unavailable', requeue=True) from None
 
 
 @app.task(
@@ -1194,23 +1227,29 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
         if not key.startswith(event_prefix):
             return "Skipped: Outside configured prefix"
         key = key[len(event_prefix):]
-    # Check the terminal ledger before guarded business work. A lost acknowledgement
-    # or replay cannot turn a recorded terminal failure back into a business retry.
+    if bucket == INPUT_BUCKET and key.startswith('outbox/'):
+        if not chat_intake.MESSAGE_KEY.fullmatch(key):
+            return 'Skipped: non-message outbox object'
+        return _deliver_chat_event(self, key)
+
     try:
-        feedback_ledger = worker_ledger(config, bucket, key)
+        stop = open_document(config, data, key)
+        if stop:
+            saved = stop.load()
+            if saved:
+                stop.resume(saved)
+                raise TerminalRecorded('Document processing requires reconciliation')
         if terminal_failure is not None:
-            if feedback_ledger is None:
-                raise RuntimeError('Terminal persistence requires enabled configuration')
-            feedback_ledger.record(bucket, data['key'], source_stage(key), terminal_failure, facts=terminal_facts)
-        recorded = feedback_ledger and feedback_ledger.get(event_identity(bucket, data['key']))
-        if recorded:
-            _write_report_stop_check(bucket, data['key'], recorded['stage'], recorded['category'])
-    except Exception:
-        # Celery preserves this intent in the durable retry message. No business
-        # route is entered while the ledger cannot be read/written.
+            if not stop:
+                raise RuntimeError('Stop persistence unavailable')
+            stop.record(terminal_failure, terminal_facts, data.get('input_context'))
+            raise TerminalRecorded('Document processing requires reconciliation')
+    except TerminalRecorded:
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning('Document stop check deferred error=%s', type(exc).__name__)
         return _retry_terminal_persistence(self, data, terminal_failure, terminal_facts)
-    if recorded:
-        raise TerminalRecorded('Equipment processing requires reconciliation')
+    source = None
     print(f"\n[ROUTER] Новое событие S3: {full_key}")
 
     try:
@@ -1218,7 +1257,15 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
         if bucket == INPUT_BUCKET and key.startswith("Задания/"):
             prnsrv_result = None
             source_storage = get_storage(f"s3://{full_key}", config.get('s3_config'))
-            source = json.loads(source_storage.read_text(f"s3://{full_key}"))
+            if 'input_event' in data:
+                try:
+                    source, denied = chat_outbox.read_input(source_storage, data)
+                except ObjectReplaced:
+                    return 'Skipped: source replaced'
+                if denied:
+                    raise chat_intake.InputRejected(denied)
+            else:
+                source = json.loads(source_storage.read_text(f"s3://{full_key}"))
             if classify_input(source) == 'codes':
                 return 'Emission block received; awaiting its production task'
             unlimited_quantity = is_unlimited_equipment_quantity(source.get('Quantity'))
@@ -1230,7 +1277,10 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
                     runtime_config=config,
                     event_id=str(getattr(getattr(self, 'request', None), 'id', '') or ''),
                 )
-            result = logic_create_order(full_key, source_data=source)
+            if 'input_event' in data:
+                result = logic_create_order(full_key, source_data=source, versioned=True)
+            else:
+                result = logic_create_order(full_key, source_data=source)
             if prnsrv_result is not None:
                 result = f"{result}; local PRNSRV: {prnsrv_result.get('result', prnsrv_result.get('state'))}"
             print(f"[OK] {result}")
@@ -1332,14 +1382,23 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
     except Exception as e:
         category = classify(e, retries=getattr(getattr(self, 'request', None), 'retries', 0),
                             retry_limit=200)
-        if category and feedback_ledger:
+        if isinstance(e, chat_intake.InputRejected):
+            if stop is None:
+                raise TerminalRecorded('Protected input excluded from chat') from None
+            category = e.category
+        if stop and category and (not stop.input or isinstance(e, chat_intake.InputRejected)):
+            facts = getattr(e, 'feedback_facts', None)
+            context = None
+            if stop.input:
+                context = stop.input.get('context') or chat_intake.input_context(source, category)
             try:
-                recorded = feedback_ledger.record(bucket, data['key'], source_stage(key), category,
-                                                  facts=getattr(e, 'feedback_facts', None))
-                _write_report_stop_check(bucket, data['key'], recorded['stage'], recorded['category'])
-            except Exception:
-                return _retry_terminal_persistence(self, data, category, getattr(e, 'feedback_facts', None))
-            raise TerminalRecorded('Equipment processing requires reconciliation') from None
+                stop.record(category, facts, context)
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Outbox publication held id=%s error=%s',
+                                                    stop.event_id, type(exc).__name__)
+                intent = dict(data, input_context=context) if context is not None else data
+                return _retry_terminal_persistence(self, intent, category, facts)
+            raise TerminalRecorded('Document processing requires reconciliation') from None
         if category:
             _write_report_stop_check(bucket, data['key'], source_stage(key), category)
         print(f"[ERROR] Processing failed: {type(e).__name__}")

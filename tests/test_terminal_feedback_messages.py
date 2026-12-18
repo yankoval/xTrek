@@ -6,9 +6,10 @@ import pytest
 from celery.exceptions import Retry
 
 from xtrek import terminal_feedback as feedback
+from legacy_feedback import TerminalLedger
 from xtrek.terminal_feedback_facts import validated_facts
 from xtrek.terminal_feedback_messages import compact_message, details_text, RESCAN_BOX, RESCAN_REMAINDER
-from xtrek.terminal_feedback_s3 import S3TerminalLedger
+from legacy_feedback import S3TerminalLedger
 from xtrek.utils import AggregationAnalyzer
 from test_terminal_feedback import settings, enable
 from test_terminal_feedback_s3 import Store
@@ -97,7 +98,7 @@ def test_full_list_frozen_and_exported_without_hidden_omissions(tmp_path, backen
     facts = result.feedback_facts
     items = [{'kind':'box', 'id': f'{i:018d}', 'position': i+1} for i in range(3000)]
     facts['issues'][0].update(count=len(items), items=items)
-    ledger = (feedback.TerminalLedger.initialize(tmp_path / 'ledger.db') if backend == 'sqlite'
+    ledger = (TerminalLedger.initialize(tmp_path / 'ledger.db') if backend == 'sqlite'
               else S3TerminalLedger(Store(str(tmp_path / 's3.db')), 's3://bucket/events'))
     row = ledger.record('bucket', 'equipment-reports/T.json', 'report-validation', 'report_aggregate_conflict', facts=facts)
     first = ledger.get(row['event_id'])
@@ -145,7 +146,7 @@ def test_new_scan_router_records_once_without_business_posts(tmp_path, router, s
     assert isinstance(task.apply(args=[data]).result, feedback.TerminalRecorded)
     assert isinstance(task.apply(args=[data]).result, feedback.TerminalRecorded)
     check.assert_called_once(); post.assert_not_called()
-    saved = feedback.TerminalLedger(settings['ledger_path']).pending()[0]
+    saved = TerminalLedger(settings['ledger_path']).pending()[0]
     assert json.loads(saved['facts_json']) == result.feedback_facts
 
 
@@ -167,8 +168,8 @@ def test_safe_facts_survive_persistence_only_retry(tmp_path, router, settings, m
     enable(tasks, settings, tmp_path)
     result, _, _ = analyze(tmp_path)
     monkeypatch.setattr(tasks, 'check_aggregation_reports', lambda *args: {'path':result})
-    original = feedback.TerminalLedger.record
-    monkeypatch.setattr(feedback.TerminalLedger, 'record', MagicMock(side_effect=OSError()))
+    original = TerminalLedger.record
+    monkeypatch.setattr(TerminalLedger, 'record', MagicMock(side_effect=OSError()))
     retry = MagicMock(side_effect=Retry())
     monkeypatch.setattr(task, 'retry', retry)
     data = {'bucket':'internal-bucket', 'key':'equipment-reports/T.json'}
@@ -176,10 +177,10 @@ def test_safe_facts_survive_persistence_only_retry(tmp_path, router, settings, m
     queued = retry.call_args.kwargs['kwargs']
     assert queued['terminal_facts'] == result.feedback_facts
     assert 'PRIVATE' not in json.dumps(queued)
-    monkeypatch.setattr(feedback.TerminalLedger, 'record', original)
+    monkeypatch.setattr(TerminalLedger, 'record', original)
     monkeypatch.setattr(tasks, 'check_aggregation_reports', MagicMock(side_effect=AssertionError('No business replay')))
     assert isinstance(task.apply(kwargs=queued).result, feedback.TerminalRecorded)
-    saved = feedback.TerminalLedger(settings['ledger_path']).pending()[0]
+    saved = TerminalLedger(settings['ledger_path']).pending()[0]
     assert json.loads(saved['facts_json']) == result.feedback_facts
 
 
@@ -287,7 +288,7 @@ def test_missing_composition_does_not_hide_introduced_codes(tmp_path, router, se
     monkeypatch.setattr('xtrek.equipment_progress.has_report_progress', lambda *a: False)
     monkeypatch.setattr(task, 'retry', MagicMock(side_effect=Retry()))
     assert isinstance(task.apply(args=[{'bucket':'internal-bucket','key':'equipment-reports/T.json'}]).result, feedback.TerminalRecorded)
-    assert feedback.TerminalLedger(settings['ledger_path']).pending()[0]['category'] == 'report_scan_conflict'
+    assert TerminalLedger(settings['ledger_path']).pending()[0]['category'] == 'report_scan_conflict'
 
 
 def test_pallet_composition_must_match_for_full_repeat():
@@ -306,7 +307,7 @@ def test_pallet_composition_must_match_for_full_repeat():
 def test_sqlite_details_lookup_is_read_only_and_refuses_ambiguity(tmp_path):
     import sqlite3
     from xtrek.terminal_feedback_messages import read_sqlite_event
-    ledger = feedback.TerminalLedger.initialize(tmp_path / 'ledger.db')
+    ledger = TerminalLedger.initialize(tmp_path / 'ledger.db')
     row = ledger.record('bucket', 'equipment-reports/T.json', 'report-validation', 'invalid_report')
     assert read_sqlite_event(ledger.path, row['event_id'][:16])['event_id'] == row['event_id']
     with sqlite3.connect(ledger.path) as db:
@@ -325,13 +326,13 @@ def test_sqlite_details_lookup_is_read_only_and_refuses_ambiguity(tmp_path):
 
 def test_old_reserved_message_survives_schema_migration(tmp_path):
     import sqlite3
-    ledger = feedback.TerminalLedger.initialize(tmp_path / 'ledger.db')
+    ledger = TerminalLedger.initialize(tmp_path / 'ledger.db')
     row = ledger.record('bucket', 'equipment-reports/T.json', 'report-validation', 'invalid_report')
     row = ledger.bind_route(row['event_id'], 'T', 'Alice', {'chat_id':'legacy'})
     with sqlite3.connect(ledger.path) as db:
         db.execute("UPDATE terminal_events SET message_text='LEGACY FROZEN BODY', delivery_state='POST_STARTED'")
         db.execute('ALTER TABLE terminal_events DROP COLUMN facts_json')
-    reopened = feedback.TerminalLedger(ledger.path)
+    reopened = TerminalLedger(ledger.path)
     saved = reopened.bind_route(row['event_id'], 'T', 'Alice', {'chat_id':'changed'})
     assert saved['message_text'] == 'LEGACY FROZEN BODY'
     assert saved['delivery_state'] == 'POST_STARTED' and saved['facts_json'] is None
@@ -467,7 +468,7 @@ def test_missing_sscc_cannot_delay_stop_for_introduced_contents(tmp_path, router
     post = MagicMock(side_effect=AssertionError('No business POST'))
     monkeypatch.setattr(tasks, 'sign_and_send_utilisation', post)
     data = {'bucket': 'internal-bucket', 'key': 'equipment-reports/T.json'}
-    ledger = feedback.TerminalLedger(settings['ledger_path'])
+    ledger = TerminalLedger(settings['ledger_path'])
     assert isinstance(task.apply(args=[data]).result, feedback.TerminalRecorded)
     assert ledger.pending()[0]['category'] == 'report_scan_conflict'
     api.get_list_cis_info.return_value = complete_responses

@@ -151,6 +151,10 @@ class MaxTerminalTransport:
         attachment = frozen_attachment(row)
         if attachment:
             payload['attachments'] = [self._upload_file(attachment)]
+        # An upload can take a minute. Recheck the signed message deadline
+        # immediately before the message POST, including after uploading TXT.
+        if 'post_deadline' in row and time.time() >= row['post_deadline']:
+            raise DeliveryUncertain('Message expired before POST')
         response = self.reader.session.post(
             MAX_API + '/messages', params={'chat_id': self.reader.chat_id},
             headers={'Authorization': self.reader.token},

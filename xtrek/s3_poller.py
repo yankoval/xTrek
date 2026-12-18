@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
+from . import chat_intake
 from .direct_mode import classify_input, validate_direct_task
 
 
@@ -26,7 +27,7 @@ LOG = logging.getLogger("xtrek.s3_poller")
 INPUT_BUCKET = "1bf11148-3595-4a07-a089-d460153b7c7a"
 INTERNAL_BUCKET = "20ab2a0c-2726-4ba1-9c7c-7deae82941ff"
 ROUTED_PREFIXES = {
-    INPUT_BUCKET: ("Задания/",),
+    INPUT_BUCKET: ("Задания/", "outbox/") if chat_intake.enabled() else ("Задания/",),
     INTERNAL_BUCKET: (
         "emissionOrders/", "emissionReceipts/", "emissions/", "kodes/",
         "utilisationReceipts/", "introduceReceipts/", "equipment-reports/",
@@ -39,11 +40,12 @@ ROUTED_PREFIXES = {
 }
 
 
-def configured_routes(input_bucket, internal_bucket, prefix=''):
+def configured_routes(input_bucket, internal_bucket, prefix='', *, env=None):
     if prefix and (prefix.startswith('/') or not prefix.endswith('/') or '..' in prefix.split('/')):
         raise ValueError('S3 event prefix must be relative and end with /')
     routes = {}
-    for bucket, prefixes in ((input_bucket, ('Задания/',)),
+    inputs = ('Задания/', 'outbox/') if chat_intake.enabled(env) else ('Задания/',)
+    for bucket, prefixes in ((input_bucket, inputs),
                              (internal_bucket, ROUTED_PREFIXES[INTERNAL_BUCKET])):
         routes.setdefault(bucket, []).extend(prefix + p for p in prefixes)
     from .max_queue_pilot import BUCKET as pilot_bucket, PREFIX as pilot_prefix, cohort
@@ -198,8 +200,11 @@ class EventLedger:
             self.db.execute("INSERT OR REPLACE INTO poller_health VALUES(?,?,?)",
                             (role, time.time(), json.dumps(metrics, sort_keys=True)))
 
-    def enqueue(self, event_id: str, bucket: str, key: str) -> bool:
-        payload = json.dumps({"bucket": bucket, "key": key}, ensure_ascii=False)
+    def enqueue(self, event_id: str, bucket: str, key: str, *, source=None) -> bool:
+        message = {"bucket": bucket, "key": key}
+        if source is not None:
+            message['input_event'] = source
+        payload = json.dumps(message, ensure_ascii=False)
         with self.db:
             cur = self.db.execute(
                 "INSERT OR IGNORE INTO s3_outbox(event_id,bucket,object_key,payload,created_at) VALUES(?,?,?,?,?)",
@@ -293,9 +298,7 @@ class ObjectReplaced(Exception):
     pass
 
 
-def source_inn_allowed(s3, bucket, key, obj, *, input_bucket, event_prefix, allowed_inns):
-    if bucket != input_bucket or not key.startswith(event_prefix + 'Задания/') or not allowed_inns:
-        return True
+def read_matching_source(s3, bucket, key, obj):
     request = {'Bucket': bucket, 'Key': key}
     if obj.get('ETag'):
         request['IfMatch'] = obj['ETag']
@@ -327,9 +330,34 @@ def source_inn_allowed(s3, bucket, key, obj, *, input_bucket, event_prefix, allo
         actual['LastModified'] = returned_modified
         if event_identity(bucket, key, actual, ()) != event_identity(bucket, key, expected, ()):
             raise ObjectReplaced()
-        source = json.loads(response['Body'].read())
+        return response['Body'].read(), response.get('VersionId')
     finally:
         response['Body'].close()
+
+
+def input_envelope(bucket, key, obj, prefix, input_bucket, env=None):
+    if (bucket != input_bucket or not key.startswith(prefix + 'Задания/')
+            or not chat_intake.input_enabled(obj.get('LastModified'), env)):
+        return None
+    return dict(id=event_identity(bucket, key, obj, ()), ETag=obj['ETag'], Size=obj['Size'],
+                LastModified=_utc(obj['LastModified']), VersionId=obj.get('VersionId'))
+
+
+def source_inn_allowed(s3, bucket, key, obj, *, input_bucket, event_prefix, allowed_inns, envelope=None):
+    if bucket != input_bucket or not key.startswith(event_prefix + 'Задания/') or not allowed_inns:
+        return True
+    raw, version = read_matching_source(s3, bucket, key, obj)
+    if envelope is not None:
+        envelope['read_version'] = version
+        try:
+            chat_intake.parse_task(key, raw, allowed_inns)
+        except chat_intake.InputRejected as exc:
+            # This delivery can only persist a rejection, never authorize a task.
+            envelope['rejected'] = exc.category
+            source = None if exc.category == 'input_format' else json.loads(raw)
+            envelope['context'] = chat_intake.input_context(source, exc.category, allowed_inns)
+        return True
+    source = json.loads(raw)
     if not isinstance(source, dict) or (source.get('PasportData') is not None
                                        and not isinstance(source['PasportData'], dict)):
         raise ValueError('Invalid source shape')
@@ -391,11 +419,11 @@ class S3EventPoller:
                 events.register('before-send.s3.' + operation, count_attempt)
         self.sdk_measurable = events is not None
 
-    def _source_inn_allowed(self, bucket, key, obj):
+    def _source_inn_allowed(self, bucket, key, obj, envelope=None):
         if bucket == self.input_bucket and key.startswith(self.event_prefix + 'Задания/') and self.allowed_inns:
             self.metrics['get_calls'] += 1
         return source_inn_allowed(self.s3, bucket, key, obj, input_bucket=self.input_bucket,
-                                  event_prefix=self.event_prefix, allowed_inns=self.allowed_inns)
+                                  event_prefix=self.event_prefix, allowed_inns=self.allowed_inns, envelope=envelope)
 
     def _discover(self, event_id, bucket, key, obj, *, retry=False):
         if self.ledger.known(event_id):
@@ -418,7 +446,8 @@ class S3EventPoller:
         if retry:
             self.metrics['object_retries'] += 1
         try:
-            allowed = self._source_inn_allowed(bucket, key, obj)
+            envelope = input_envelope(bucket, key, obj, self.event_prefix, self.input_bucket)
+            allowed = self._source_inn_allowed(bucket, key, obj, envelope)
         except Exception as exc:
             # SQLite writes are outside this handler: a disk error must abort
             # the page, never be reclassified as a recoverable S3 error.
@@ -432,7 +461,7 @@ class S3EventPoller:
                 self.ledger.resolve_retry(event_id, 'replaced')
             return
         if allowed:
-            self.metrics['new_events'] += int(self.ledger.enqueue(event_id, bucket, key))
+            self.metrics['new_events'] += int(self.ledger.enqueue(event_id, bucket, key, **({'source': envelope} if envelope else {})))
         else:
             self.metrics['inn_denied'] += 1
         if retry:
@@ -506,6 +535,8 @@ class S3EventPoller:
                 self.metrics['records'] += len(records)
                 for obj in records:
                     key = obj['Key']
+                    if chat_intake.ignored_key(key, self.event_prefix):
+                        continue
                     if bucket == pilot_bucket and prefix == pilot_prefix:
                         if not pilot_cohort.admits_object(key, obj.get('LastModified')):
                             continue

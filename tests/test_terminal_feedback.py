@@ -6,7 +6,8 @@ from celery.exceptions import Retry
 import pytest
 
 from xtrek import terminal_feedback as feedback
-from xtrek import terminal_feedback_runtime as runtime
+from legacy_feedback import TerminalLedger
+import legacy_feedback as runtime
 from xtrek.terminal_feedback_max import MaxTerminalTransport, deliver
 from xtrek.pallet_label_max_notifier import HistoryIncomplete
 from test_equipment_report_prerequisites import router
@@ -14,7 +15,7 @@ from test_equipment_report_prerequisites import router
 
 @pytest.fixture
 def settings(tmp_path):
-    ledger = feedback.TerminalLedger.initialize(tmp_path / 'terminal.sqlite3')
+    ledger = TerminalLedger.initialize(tmp_path / 'terminal.sqlite3')
     return {'version': 1, 'enabled': True, 'ledger_path': ledger.path,
             'operator_routes': {'Alice': 'line-a', 'Bob': 'line-b', 'Shared': '$default'},
             'default_route': 'line-a', 'production_order_overrides': {}, 'protected_ids': [],
@@ -25,7 +26,7 @@ def settings(tmp_path):
 
 @pytest.fixture
 def ledger(settings):
-    return feedback.TerminalLedger(settings['ledger_path'])
+    return TerminalLedger(settings['ledger_path'])
 
 
 def ready(ledger, settings, category='invalid_report', key='equipment-reports/order.json'):
@@ -37,6 +38,9 @@ def enable(tasks, settings, tmp_path):
     path = tmp_path / 'settings.json'
     path.write_text(json.dumps(settings))
     tasks.config['terminal_feedback_config'] = str(path)
+    # Preserve historical v1 inputs in these tests. The v2 worker tests
+    # exercise the live S3 stop, tags and delivery in test_chat_outbox.py.
+    tasks.open_document = lambda *args: runtime.archived_document(tasks, *args)
 
 
 @pytest.mark.parametrize('operator,chat', [
@@ -67,7 +71,7 @@ def test_durable_category_identity_and_redaction(ledger, settings, category):
     assert same['event_id'] == row['event_id']
     assert same['category'] == category
     assert same['terminal_state'] == 'RECONCILIATION_REQUIRED'
-    reopened = feedback.TerminalLedger(ledger.path)
+    reopened = TerminalLedger(ledger.path)
     assert len(reopened.pending()) == 1
     assert reopened.get(row['event_id']) == row
     sensitive = 'TOKEN-secret\n010000000000000021PRIVATE\x1d93PRIVATE'
@@ -104,13 +108,13 @@ def test_missing_ledger_never_recreated(tmp_path, ledger):
         ledger.pending()
     assert not Path(ledger.path).exists()
     with pytest.raises(RuntimeError):
-        feedback.TerminalLedger(tmp_path / 'absent')
+        TerminalLedger(tmp_path / 'absent')
 
 
 def test_concurrent_claim_is_single_winner(ledger, settings):
     row = ready(ledger, settings)
     with ThreadPoolExecutor(max_workers=8) as pool:
-        claims = list(pool.map(lambda _: feedback.TerminalLedger(ledger.path).claim_post(row['event_id']), range(8)))
+        claims = list(pool.map(lambda _: TerminalLedger(ledger.path).claim_post(row['event_id']), range(8)))
     assert sum(claims) == 1
 
 
@@ -124,7 +128,7 @@ def test_ambiguous_post_never_repeated_after_restart(ledger, settings, outcome):
     if outcome == 'crash-before-post':
         assert ledger.claim_post(row['event_id'])
     assert deliver(ledger, row, transport) == 'GET_RECONCILIATION_REQUIRED'
-    reopened = feedback.TerminalLedger(ledger.path)
+    reopened = TerminalLedger(ledger.path)
     assert deliver(reopened, row, transport) == 'GET_RECONCILIATION_REQUIRED'
     assert transport.post.call_count == (0 if outcome == 'crash-before-post' else 1)
     transport.find.return_value = 'get-confirmed-mid'
@@ -275,8 +279,8 @@ def test_persistence_failure_retry_contains_only_terminal_intent_and_does_not_re
     enable(tasks, settings, tmp_path)
     business = MagicMock(side_effect=tasks.CisInformationChangeRejected('SECRET'))
     monkeypatch.setattr(tasks, 'logic_update_cis_information_change', business)
-    original = feedback.TerminalLedger.record
-    monkeypatch.setattr(feedback.TerminalLedger, 'record', MagicMock(side_effect=OSError('disk full SECRET')))
+    original = TerminalLedger.record
+    monkeypatch.setattr(TerminalLedger, 'record', MagicMock(side_effect=OSError('disk full SECRET')))
     retry = MagicMock(side_effect=Retry())
     monkeypatch.setattr(task, 'retry', retry)
     data = {'bucket': 'internal-bucket', 'key': 'cisInformationChangeReceipts/order.json'}
@@ -286,7 +290,7 @@ def test_persistence_failure_retry_contains_only_terminal_intent_and_does_not_re
     assert queued['args'] == ()
     assert queued['kwargs'] == {'data': data, 'terminal_failure': 'cis_rejected'}
     assert 'SECRET' not in str(queued)
-    monkeypatch.setattr(feedback.TerminalLedger, 'record', original)
+    monkeypatch.setattr(TerminalLedger, 'record', original)
     assert isinstance(task.apply(kwargs=queued['kwargs'], retries=201).result, feedback.TerminalRecorded)
     business.assert_called_once()
     assert len(ledger.pending()) == 1
@@ -411,7 +415,7 @@ def test_failed_retry_publish_requeues_original_delivery(router, monkeypatch, se
     tasks, task, _ = router
     enable(tasks, settings, tmp_path)
     monkeypatch.setattr(tasks, 'logic_start_equipment_reports', MagicMock(side_effect=feedback.TerminalBusinessError()))
-    monkeypatch.setattr(feedback.TerminalLedger, 'record', MagicMock(side_effect=OSError()))
+    monkeypatch.setattr(TerminalLedger, 'record', MagicMock(side_effect=OSError()))
     retry = MagicMock(side_effect=RuntimeError('broker unavailable SECRET'))
     monkeypatch.setattr(task, 'retry', retry)
     task.push_request(retries=200)

@@ -11,7 +11,7 @@ from xtrek import equipment_task_contract as contract
 from xtrek import utils, operation_state
 from parallel_flow_store import SharedStorage
 from xtrek.task_notifier import TaskNotifier, NotifierSettings, TASK_BUCKET
-from xtrek.terminal_feedback import TerminalLedger
+from legacy_feedback import TerminalLedger
 from test_equipment_report_prerequisites import router
 from test_terminal_feedback import settings, enable
 from test_prnsrv_local import install_fake_prnsrv

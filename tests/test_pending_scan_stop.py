@@ -7,7 +7,9 @@ from unittest.mock import MagicMock
 import pytest
 from celery.exceptions import Retry
 
-from xtrek import terminal_feedback as feedback, terminal_feedback_runtime as runtime
+from xtrek import terminal_feedback as feedback
+from legacy_feedback import TerminalLedger
+import legacy_feedback as runtime
 from xtrek.terminal_feedback_facts import validated_facts
 from xtrek.utils import AggregationAnalyzer
 from test_terminal_feedback import settings, enable
@@ -102,7 +104,7 @@ def test_unconfirmed_sscc_with_ready_contents_waits_without_notification(
     for retries in [0, 200, 1200]:
         assert task.apply(args=[{'bucket': 'internal-bucket', 'key': KEY}], retries=retries).state == 'RETRY'
     assert checker.call_count == 3
-    assert not feedback.TerminalLedger(settings['ledger_path']).pending()
+    assert not TerminalLedger(settings['ledger_path']).pending()
     factory = MagicMock()
     assert runtime.drain(settings, {}, read_json=MagicMock(), transport_factory=factory) == {}
     factory.return_value.post.assert_not_called()
@@ -162,7 +164,7 @@ def test_unconfirmed_sscc_waits_even_with_own_applied_progress(
     assert task.apply(args=[{'bucket': 'internal-bucket', 'key': KEY}]).state == 'RETRY'
     progress.assert_called_once()
     blocked.assert_not_called()
-    assert not feedback.TerminalLedger(settings['ledger_path']).pending()
+    assert not TerminalLedger(settings['ledger_path']).pending()
 
 
 def test_restored_explicit_not_found_allows_ready_report_to_proceed(
@@ -184,7 +186,7 @@ def test_restored_explicit_not_found_allows_ready_report_to_proceed(
     create.assert_called_once()
     send.assert_called_once()
     blocked.assert_not_called()
-    assert not feedback.TerminalLedger(settings['ledger_path']).pending()
+    assert not TerminalLedger(settings['ledger_path']).pending()
 
 
 def test_all_343_responses_still_leave_46_sscc_unconfirmed(scenario):
@@ -230,7 +232,7 @@ def test_confirmed_violation_stops_once_tags_and_notifies(scenario, router, sett
     monkeypatch.setattr(task, 'retry', retry)
     post = MagicMock(side_effect=AssertionError('No business POST'))
     monkeypatch.setattr(tasks, 'sign_and_send_utilisation', post)
-    ledger = feedback.TerminalLedger(settings['ledger_path'])
+    ledger = TerminalLedger(settings['ledger_path'])
     for retries in [0, 200, 1200]:
         result = task.apply(args=[{'bucket': 'internal-bucket', 'key': KEY}], retries=retries)
         assert isinstance(result.result, feedback.TerminalRecorded)
@@ -272,7 +274,7 @@ def test_restored_statuses_are_rechecked_then_recorded_once(scenario, router, se
     for response in responses:
         response['cisInfo'].pop('status', None)
     assert task.apply(args=[data]).state == 'RETRY'
-    assert not feedback.TerminalLedger(settings['ledger_path']).pending()
+    assert not TerminalLedger(settings['ledger_path']).pending()
     scenario[1].get_list_cis_info.return_value = complete
     for response in scenario[1].get_list_cis_info.return_value:
         if 'requestedCis' in response:
@@ -280,7 +282,7 @@ def test_restored_statuses_are_rechecked_then_recorded_once(scenario, router, se
     assert isinstance(task.apply(args=[data]).result, feedback.TerminalRecorded)
     assert isinstance(task.apply(args=[data]).result, feedback.TerminalRecorded)
     assert checker.call_count == 2
-    rows = feedback.TerminalLedger(settings['ledger_path']).pending()
+    rows = TerminalLedger(settings['ledger_path']).pending()
     assert len(rows) == 1 and rows[0]['category'] == 'report_partial_repeat'
     post.assert_not_called()
 
@@ -288,7 +290,7 @@ def test_restored_statuses_are_rechecked_then_recorded_once(scenario, router, se
 def test_recorded_stop_blocks_recheck(scenario, router, settings, tmp_path, monkeypatch):
     tasks, task, _ = router
     enable(tasks, settings, tmp_path)
-    ledger = feedback.TerminalLedger(settings['ledger_path'])
+    ledger = TerminalLedger(settings['ledger_path'])
     ledger.record('internal-bucket', KEY, 'report-validation', 'report_scan_conflict', facts=check(scenario).feedback_facts)
     logic = MagicMock(side_effect=AssertionError('Terminal fence blocks even a fresh precheck'))
     monkeypatch.setattr(tasks, 'logic_start_equipment_reports', logic)
@@ -376,7 +378,7 @@ def test_only_conflicting_statuses_do_not_create_terminal_stop(scenario, router,
     monkeypatch.setattr(tasks, 'check_aggregation_reports', lambda *a: {'path': check(scenario)})
     monkeypatch.setattr(task, 'retry', MagicMock(side_effect=Retry()))
     assert task.apply(args=[{'bucket': 'internal-bucket', 'key': KEY}]).state == 'RETRY'
-    assert not feedback.TerminalLedger(settings['ledger_path']).pending()
+    assert not TerminalLedger(settings['ledger_path']).pending()
     tasks.get_storage.return_value.set_tags.assert_not_called()
 
 

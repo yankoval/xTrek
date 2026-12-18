@@ -11,7 +11,8 @@ from xtrek.suz_rejection import SuzUtilisationRejected, classify_utilisation_rej
 from xtrek.operation_state import OperationState, ReconciliationRequired, OperationConflict, OperationBusy, guarded, before_external_request
 from xtrek.storage import LocalStorage
 from xtrek import terminal_feedback as feedback
-from xtrek import terminal_feedback_runtime as runtime
+from legacy_feedback import TerminalLedger
+import legacy_feedback as runtime
 from test_equipment_report_prerequisites import router
 from test_terminal_feedback import settings, ledger, enable
 
@@ -227,15 +228,15 @@ def test_failed_notification_record_uses_persistence_only_retry(
     send, post = api_send(tmp_path, monkeypatch, response(payload), body)
     submit, root = guarded_send(tmp_path, send)
     monkeypatch.setattr(tasks, 'logic_start_equipment_reports', lambda key: submit('order'))
-    original = feedback.TerminalLedger.record
-    monkeypatch.setattr(feedback.TerminalLedger, 'record', Mock(side_effect=OSError()))
+    original = TerminalLedger.record
+    monkeypatch.setattr(TerminalLedger, 'record', Mock(side_effect=OSError()))
     retry = Mock(side_effect=Retry()); monkeypatch.setattr(task, 'retry', retry)
     data = {'bucket': 'internal-bucket', 'key': 'equipment-reports/order.json'}
     assert task.apply(args=[data]).state == 'RETRY'
     persisted = retry.call_args.kwargs
     assert persisted['kwargs'] == {'data': data, 'terminal_failure': category}
     assert persisted['max_retries'] is None
-    monkeypatch.setattr(feedback.TerminalLedger, 'record', original)
+    monkeypatch.setattr(TerminalLedger, 'record', original)
     assert isinstance(task.apply(kwargs=persisted['kwargs']).result, feedback.TerminalRecorded)
     assert ledger.pending()[0]['category'] == category
     post.assert_called_once()
@@ -269,7 +270,7 @@ def test_network_failure_remains_uncertain(tmp_path, monkeypatch):
 
 def _competing_rejection_worker(store_path):
     from token_lock_store import ProcessLockStore
-    from xtrek.terminal_feedback_s3 import S3TerminalLedger
+    from legacy_feedback import S3TerminalLedger
     store = ProcessLockStore(store_path)
     guard = OperationState(store, 's3://synthetic/guards', 'send-utilisation', 'order')
     ledger = S3TerminalLedger(store, 's3://synthetic/terminal')
