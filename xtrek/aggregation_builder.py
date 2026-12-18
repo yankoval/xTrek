@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Optional, Sequence
 
@@ -301,6 +302,49 @@ def _validate_uniqueness(report: CanonicalEquipmentReport) -> None:
                         f"Duplicate product code: {product_code}"
                     )
                 product_codes.add(product_code)
+
+
+def build_product_set_report(
+    units: list[Mapping[str, Any]], participant_id: str,
+) -> AggregationReport:
+    """Build the True API body from new or legacy aggSetTasks rows.
+
+    Only the SET route can supply the missing type for queued legacy tasks.
+    Never reinterpret a transport row or silently discard its children.
+    """
+    if not isinstance(units, list) or not units:
+        raise AggregationBuildError("Expected non-empty aggregationUnits")
+
+    result = []
+    seen = set()
+    for index, row in enumerate(units):
+        if (not isinstance(row, Mapping)
+                or row.get("unitSerialNumberType", "PRODUCT_SET") != "PRODUCT_SET"
+                or row.get("aggregationType", "AGGREGATION") != "AGGREGATION"
+                or set(row) - {"unitSerialNumber", "unitSerialNumberType", "aggregationType", "sntins"}):
+            raise AggregationBuildError(f"Invalid product set row at index {index}")
+
+        parent = cut_crypto_tail(row.get("unitSerialNumber"))
+        if not re.fullmatch(r"01[0-9]{14}21.+", parent):
+            raise AggregationBuildError(f"Invalid product set identifier at index {index}")
+        if result and len(parent) != len(result[0].unitSerialNumber):
+            raise AggregationBuildError("Product set identifiers must have the same length")
+
+        children = row.get("sntins")
+        if not isinstance(children, list) or not children:
+            raise AggregationBuildError(f"Expected non-empty sntins at index {index}")
+        codes = [cut_crypto_tail(code) for code in children]
+        for code in [parent, *codes]:
+            if not code.strip() or code in seen:
+                raise AggregationBuildError(f"Empty or duplicate identifier at index {index}")
+            seen.add(code)
+
+        result.append(AggregationUnit(
+            unitSerialNumber=parent,
+            unitSerialNumberType="PRODUCT_SET",
+            sntins=codes,
+        ))
+    return AggregationReport(participantId=participant_id, aggregationUnits=result)
 
 
 def build_aggregation_report(

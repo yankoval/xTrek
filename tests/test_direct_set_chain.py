@@ -114,6 +114,12 @@ def test_direct_set_chain_from_emission(monkeypatch, tmp_path, parent_first):
     assert len(report['readyBox'])==3
     parents=[b['boxNumber'].split('\x1d')[0] for b in report['readyBox']]
     assert set(parents)=={c.split('\x1d')[0] for c in codes(set_gtin,3)}
+    rows = read('agg_set_tasks', pid)['aggregationUnits']
+    assert [row['unitSerialNumber'] for row in rows] == parents
+    assert all(row['unitSerialNumberType'] == 'PRODUCT_SET' for row in rows)
+    assert [row['sntins'] for row in rows] == [
+        [code.split('\x1d')[0] for code in box['productNumbersFull']] for box in report['readyBox']
+    ]
     used=[]
     for box in report['readyBox']:
         items=box['productNumbersFull'];assert len(items)==3
