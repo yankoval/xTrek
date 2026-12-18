@@ -7,8 +7,10 @@ import argparse
 import json
 import os
 import logging
+from datetime import datetime, timezone
 from pathlib import Path
 
+from . import max_routing
 from .terminal_feedback import TerminalLedger, RouteConfigurationError, select_route, source_stage
 
 PROTECTED_IDS = {'623c20fa-f90c-4478-aeae-9c6635cedc9f'}
@@ -96,8 +98,8 @@ def resolve_order(row, settings, config, read_json=_read_s3_json, *, with_contex
         raise ValueError('Protected source is held')
     order_root = config.get('production_orders_path') or root + 'productionOrders/'
     order = read_json(config, order_root.rstrip('/') + '/' + order_id + '.json')
-    # Read only the exact field requested. No fallback to report.operator or aliases.
-    if not with_context:
+    shared = bool(max_routing.routing_cutoff())
+    if not shared and not with_context:
         return order_id, order.get('operator')
     report_id = order_id
     context_order = order
@@ -108,10 +110,44 @@ def resolve_order(row, settings, config, read_json=_read_s3_json, *, with_contex
         if separator and len(gtin) == 14 and gtin.isdecimal() and str(order.get('Gtin')) == gtin:
             context_order = read_json(config, order_root.rstrip('/') + '/' + parent + '.json')
             report_id = parent
+        elif shared:
+            raise ValueError('Unverified virtual order parent')
+    operator = max_routing.passport_operator(context_order) if shared else order.get('operator')
+    if not with_context:
+        return order_id, operator
     passport = context_order.get('PasportData') or {}
     context = {'report_id': report_id, 'article': context_order.get('Article'),
                'batch': passport.get('Batch_number') if isinstance(passport, dict) else None}
-    return order_id, order.get('operator'), context
+    if shared:
+        # Distinguish frozen passport data from a legacy ROUTE_HELD snapshot.
+        context['routing_source'] = 'PasportData.operator'
+    return order_id, operator, context
+
+
+def _delivery_route(settings, config, row):
+    context = json.loads(row.get('context_json') or '{}')
+    operator = json.loads(row['operator_raw'])
+    if context.get('routing_source') != 'PasportData.operator':
+        return select_route(settings, operator)
+    if not max_routing.routing_cutoff():
+        raise RouteConfigurationError('Shared MAX routing disabled for pending passport event')
+
+    import boto3
+    # Local settings supply the MAX transport, not the destination.
+    route = select_route(settings, None)
+    client = boto3.client('s3', **config['s3_config'])
+    report_id = _identifier(context['report_id'])
+    if max_routing.SOURCE_UUID.search(report_id):
+        # The same timestamp selects the same revision even for a late failure.
+        head = client.head_object(Bucket=max_routing.TASK_BUCKET, Key=f'equipment-tasks/{report_id}.json')
+        ready = head['LastModified']
+    else:
+        # Existing-code orders have no UUID-linked equipment task.
+        ready = datetime.fromtimestamp(row['created_at'], timezone.utc)
+    route['chat_id'] = max_routing.route_chat(
+        client, max_routing.TASK_BUCKET, report_id, ready,
+        source={'PasportData': {'operator': operator}})
+    return route
 
 
 def drain(settings, config, *, transport_factory=None, read_json=_read_s3_json):
@@ -140,9 +176,10 @@ def drain(settings, config, *, transport_factory=None, read_json=_read_s3_json):
                     context = json.loads(row.get('context_json') or '{}')
                 # Freeze the exact source before route validation, including a broken default.
                 row = ledger.bind_route(row['event_id'], order_id, operator, None, context=context)
-                route = select_route(settings, json.loads(row['operator_raw']))
-                row = ledger.bind_route(row['event_id'], row['production_order_id'],
-                                        json.loads(row['operator_raw']), route)
+                if not row['route_json']:
+                    route = _delivery_route(settings, config, row)
+                    row = ledger.bind_route(row['event_id'], row['production_order_id'],
+                                            json.loads(row['operator_raw']), route)
             if not row['route_json']:
                 state = 'ROUTE_HELD'
             else:
