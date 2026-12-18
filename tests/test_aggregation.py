@@ -3,6 +3,7 @@ import pytest
 from unittest.mock import MagicMock, patch
 from pathlib import Path
 from xtrek.create_emission_task_sample import create_aggregation_report, create_aggregation_set_report
+from xtrek.operation_state import ReconciliationRequired
 
 @pytest.fixture
 def mock_config():
@@ -230,7 +231,7 @@ def test_create_aggregation_report_no_report(mock_config):
         assert result is None
 
 
-def test_set_aggregation_keeps_original_payload(tmp_path, monkeypatch):
+def test_set_aggregation_builds_product_set_rows_without_crypto_tails(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     source = tmp_path / 'equipmentSetReports'
     target = tmp_path / 'aggSetTasks'
@@ -239,7 +240,8 @@ def test_set_aggregation_keeps_original_payload(tmp_path, monkeypatch):
     set_code = '010464028699989421SET01'
     component = '010468003824078221UNIT01'
     report = {'id': 'set-01', 'readyBox': [
-        {'boxNumber': set_code, 'productNumbersFull': [component]},
+        {'boxNumber': set_code + '\x1d93XXX', 'productNumbersFull': [component + '\x1d91ABC', component + 'B']},
+        {'boxNumber': set_code[:-1] + '2', 'productNumbersFull': [component + 'C']},
     ]}
     (source / 'set-01.json').write_text(json.dumps(report))
     config = {'equipment_set_reports': str(source), 'agg_set_tasks': str(target)}
@@ -250,5 +252,26 @@ def test_set_aggregation_keeps_original_payload(tmp_path, monkeypatch):
         'participantId': '9718180660',
         'productionOrderId': 'set-01',
         'productGroup': 'chemistry',
-        'aggregationUnits': [{'unitSerialNumber': set_code, 'sntins': [component]}],
+        'aggregationUnits': [
+            {'unitSerialNumber': set_code, 'sntins': [component, component + 'B'],
+             'aggregationType': 'AGGREGATION', 'unitSerialNumberType': 'PRODUCT_SET'},
+            {'unitSerialNumber': set_code[:-1] + '2', 'sntins': [component + 'C'],
+             'aggregationType': 'AGGREGATION', 'unitSerialNumberType': 'PRODUCT_SET'},
+        ],
     }
+
+
+def test_invalid_product_set_stops_before_publishing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / 'equipmentSetReports'
+    source.mkdir()
+    target = tmp_path / 'aggSetTasks'
+    report = {'id': 'set-01', 'readyBox': [
+        {'boxNumber': '010464028699989421SET01', 'productNumbersFull': []},
+    ]}
+    (source / 'set-01.json').write_text(json.dumps(report))
+    config = {'equipment_set_reports': str(source), 'agg_set_tasks': str(target)}
+    with patch('xtrek.create_emission_task_sample.load_config', return_value=config):
+        with pytest.raises(ReconciliationRequired, match='non-empty sntins'):
+            create_aggregation_set_report('set-01', 'chemistry', '9718180660')
+    assert not (target / 'set-01.json').exists()

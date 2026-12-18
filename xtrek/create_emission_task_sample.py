@@ -15,7 +15,7 @@ from .suz_api_models import (
     EmissionOrder, OrderAttributes, OrderProduct, EmissionOrderreceipts,
     EmissionOrderStatus, ProductionOrder, PasportData,
     UtilisationReport, UtilisationReportReceipt, UtilisationReportStatus,
-    AggregationReport, AggregationUnit, EquipmentAggTask, EquipmentAggTaskReport,
+    EquipmentAggTask, EquipmentAggTaskReport,
     EquipmentAggBox, DocumentWrapper, IntroduceMessage, IntroduceProduct, GtinDocument,
     CisInformationChangeCodeGroup, CisInformationChangeMessage,
     DisaggregationProduct, DisaggregationMessage,
@@ -42,6 +42,7 @@ from .sign import DocumentSigner, SigningError
 from .aggregation_builder import (
     AggregationBuildError,
     build_aggregation_report,
+    build_product_set_report,
     cut_crypto_tail,
     extract_full_product_codes,
     get_equipment_report_version,
@@ -3203,33 +3204,13 @@ def create_aggregation_set_report(task_uuid: str, group: str, inn_override: str 
 
         logger.info(f"[*] Используется ИНН участника: {inn}")
 
-        # 3. Формируем целевой отчет AggregationReport
-        aggregation_units = []
-        for box in report_obj.readyBox:
-            # Очистка кода набора (unitSerialNumber) от криптохвоста
-            clean_unit_sn = box.boxNumber.split('')[0]
-
-            # Очистка кодов комплектующих (sntins) от криптохвоста
-            clean_sntins = []
-            codes_list = box.productNumbersFull or []
-            for code in codes_list:
-                clean_code = code.split('')[0]
-                clean_sntins.append(clean_code)
-
-            unit = AggregationUnit(
-                unitSerialNumber=clean_unit_sn,
-                aggregationType=None, # Для наборов исключаем это поле
-                sntins=clean_sntins,
-                unitSerialNumberList=None
-            )
-            aggregation_units.append(unit)
-
-        final_report = AggregationReport(
-            participantId=inn,
-            aggregationUnits=aggregation_units,
-            productGroup=group,
-            productionOrderId=task_uuid
-        )
+        # Метаданные сохраняются только в задании xTrek.
+        final_report = build_product_set_report([
+            {"unitSerialNumber": box.boxNumber, "sntins": box.productNumbersFull}
+            for box in report_obj.readyBox
+        ], inn)
+        final_report.productGroup = group
+        final_report.productionOrderId = task_uuid
 
         # 4. Сохраняем итоговый отчет
         storage_agg = get_storage(agg_set_tasks_path, s3_config)
@@ -3247,6 +3228,9 @@ def create_aggregation_set_report(task_uuid: str, group: str, inn_override: str 
 
         return task_uuid
 
+    except AggregationBuildError as exc:
+        # Повтор того же задания не исправит состав или формат КИН.
+        raise ReconciliationRequired(str(exc)) from exc
     except Exception as e:
         if isinstance(e, (OperationBusy, OperationConflict, ReconciliationRequired)):
             raise
@@ -3298,6 +3282,15 @@ def sign_and_send_aggregation_set(task_uuid: str, group: str, signing_dir: str, 
         if not inn:
             raise RuntimeError(f"[!] Не найден participantId в отчете {task_uuid}")
 
+        # Не перезаписываем старые aggSetTasks: их содержимое входит в хеш операции.
+        if (report_data.get('productionOrderId', task_uuid) != task_uuid
+                or report_data.get('productGroup', group) != group):
+            raise ReconciliationRequired("Set aggregation task identity mismatch")
+        try:
+            document = build_product_set_report(report_data.get('aggregationUnits'), inn)
+        except AggregationBuildError as exc:
+            raise ReconciliationRequired(str(exc)) from exc
+
         # 2. Токен
         base_path = os.path.dirname(os.path.abspath(__file__))
         org_manager = OrganizationManager(os.path.join(base_path, 'my_orgs'))
@@ -3311,7 +3304,7 @@ def sign_and_send_aggregation_set(task_uuid: str, group: str, signing_dir: str, 
         # 3. Подготовка к подписи
         unique_id = uuid.uuid4()
         body_filename = f"{inn}_{unique_id}_agg_set.json"
-        body_bytes = report_content if isinstance(report_content, bytes) else report_content.encode('utf-8')
+        body_bytes = document.to_json().encode('utf-8')
         signer = document_signer if document_signer is not None else DocumentSigner(config)
         with signer.prepare(inn, body_bytes, body_filename, signing_dir, timeout) as signed:
             local_body_path = signed.body_path
@@ -3319,11 +3312,10 @@ def sign_and_send_aggregation_set(task_uuid: str, group: str, signing_dir: str, 
             doc_base64 = base64.b64encode(body_bytes).decode("utf-8")
             sig_base64 = signed.signature
 
-            # Создаем обертку для SETS_AGGREGATION
             wrapper = DocumentWrapper(
                 document_format="MANUAL",
                 product_document=doc_base64,
-                type="SETS_AGGREGATION",
+                type="AGGREGATION_DOCUMENT",
                 signature=sig_base64
             )
 

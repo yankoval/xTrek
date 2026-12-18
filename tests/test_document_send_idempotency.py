@@ -187,6 +187,22 @@ _SIGN_INN = '7701234567'
 _SIGN_THUMB = 'A1' * 20
 _SIGN_SIGNATURE = 'c2lnbmF0dXJl'
 
+_SET_ROWS = [
+    {'unitSerialNumber': '010460000000000021SET01', 'sntins': ['010460000000000121A', '010460000000000121B']},
+    {'unitSerialNumber': '010460000000000021SET02', 'sntins': ['010460000000000121C']},
+]
+_SET_DOCUMENT = {
+    'participantId': _SIGN_INN,
+    'aggregationUnits': [dict(row, unitSerialNumberType='PRODUCT_SET', aggregationType='AGGREGATION')
+                         for row in _SET_ROWS],
+}
+_SET_CASES = [
+    ('aggregation_set', 'agg_set_tasks', 'agg_set_receipts',
+     {'participantId': _SIGN_INN, 'productionOrderId': 'TASK-1', 'productGroup': 'chemistry',
+      'aggregationUnits': rows}, 'AGGREGATION_DOCUMENT')
+    for rows in (_SET_ROWS, _SET_DOCUMENT['aggregationUnits'])
+]
+
 _DOCUMENT_CASES = [
     ('emission', 'emission_orders_path', 'emission_receipts',
      {'products': [{'gtin': '04600000000000'}], 'attributes': {'contactPerson': 'Тест'}}, None),
@@ -197,8 +213,7 @@ _DOCUMENT_CASES = [
      {'participant_inn': _SIGN_INN, 'productionOrderId': 'PROD-1'}, 'LP_INTRODUCE_GOODS'),
     ('aggregation', 'agg-tasks', 'agg-receipts',
      {'participantId': _SIGN_INN, 'aggregationUnits': []}, 'AGGREGATION_DOCUMENT'),
-    ('aggregation_set', 'agg_set_tasks', 'agg_set_receipts',
-     {'participantId': _SIGN_INN, 'aggregationUnits': []}, 'SETS_AGGREGATION'),
+    *_SET_CASES,
     ('disaggregation', 'disaggregation-tasks', 'disaggregation-receipts',
      {'participant_inn': _SIGN_INN, 'products_list': [{'uitu': '00000123456789012345'}]},
      'DISAGGREGATION_DOCUMENT'),
@@ -299,6 +314,10 @@ def test_every_document_uses_selected_signer_and_exact_sent_bytes(signing_workfl
         payload = dict(ctx['payload'])
         payload.pop('productionOrderId', None)
         assert ctx['signed_bytes'][0] == json.dumps(payload, separators=(',', ':')).encode()
+    elif ctx['operation'] == 'aggregation_set':
+        assert json.loads(ctx['signed_bytes'][0]) == _SET_DOCUMENT
+        assert ctx['api'].documents_create.call_args.kwargs == {'pg': 'chemistry'}
+        assert (Path(ctx['config']['agg_set_tasks']) / 'TASK-1.json').read_bytes() == ctx['source_bytes']
     else:
         assert ctx['signed_bytes'][0] == ctx['source_bytes']
     assert ctx['tokens'].get_token_value_for.call_args.args[0] == _SIGN_INN
@@ -356,3 +375,70 @@ def test_receipt_prevents_second_local_signature_and_send(signing_workflow):
     ctx['api'].documents_create.assert_called_once()
     ctx['local'].assert_called_once()
     ctx['exchange'].assert_not_called()
+
+
+@pytest.mark.parametrize('signing_workflow', [_SET_CASES[0]], indirect=True)
+@pytest.mark.parametrize('override', [
+    {'aggregationUnits': []},
+    {'aggregationUnits': [dict(_SET_ROWS[0], unitSerialNumberType='BOX')]},
+    {'aggregationUnits': [dict(_SET_ROWS[0], unitSerialNumber='00123456789012345678')]},
+    {'aggregationUnits': [dict(_SET_ROWS[0], sntins=[])]},
+    {'aggregationUnits': [dict(_SET_ROWS[0], unitSerialNumberList=['box'])]},
+    {'aggregationUnits': [_SET_ROWS[0], dict(_SET_ROWS[1], sntins=_SET_ROWS[0]['sntins'])]},
+    {'aggregationUnits': [_SET_ROWS[0], dict(_SET_ROWS[1], unitSerialNumber='010460000000000021LONGER')]},
+    {'productionOrderId': 'OTHER'},
+    {'productGroup': 'other'},
+])
+def test_invalid_set_never_reaches_signing_or_post(signing_workflow, override):
+    ctx = signing_workflow
+    task = Path(ctx['config']['agg_set_tasks']) / 'TASK-1.json'
+    task.write_text(json.dumps({**ctx['payload'], **override}))
+    with pytest.raises(workflow.ReconciliationRequired):
+        ctx['execute']()
+    assert not ctx['signed_bytes']
+    assert not ctx['api'].mock_calls
+    assert not ctx['receipt'].exists()
+
+
+@pytest.mark.parametrize('signing_workflow', [_SET_CASES[0]], indirect=True)
+@pytest.mark.parametrize('kind', ['SETS_AGGREGATION', 'AGGREGATION_DOCUMENT'])
+def test_existing_set_document_only_polls_original_id(signing_workflow, kind, tmp_path, monkeypatch):
+    ctx = signing_workflow
+    monkeypatch.chdir(tmp_path)
+    ctx['config']['agg_sets'] = str(tmp_path / 'statuses')
+    ctx['receipt'].parent.mkdir()
+    receipt = {'document_id': 'EXISTING', 'productionOrderId': 'TASK-1'}
+    ctx['receipt'].write_text(json.dumps(receipt))
+    assert ctx['execute']() == receipt
+    ctx['api'].doc.return_value = {'number': 'EXISTING', 'type': kind, 'status': 'CHECKED_OK'}
+    result = workflow.update_aggregation_set_status('TASK-1', 'chemistry')
+    assert result == {'number': 'EXISTING', 'type': kind, 'status': 'CHECKED_OK',
+                      'productionOrderId': 'TASK-1'}
+    ctx['api'].doc.assert_called_once_with('EXISTING', pg='chemistry')
+    ctx['api'].documents_create.assert_not_called()
+    assert not ctx['signed_bytes']
+
+
+@pytest.mark.parametrize('signing_workflow', _SET_CASES, indirect=True)
+@pytest.mark.parametrize('failure', ['response_lost', 'receipt_save'])
+def test_guarded_set_replay_never_posts_again(signing_workflow, failure, tmp_path, monkeypatch):
+    ctx = signing_workflow
+    ctx['config']['operation_state_path'] = str(tmp_path / 'guards')
+    if failure == 'response_lost':
+        ctx['api'].documents_create.side_effect = TimeoutError('response lost')
+        with pytest.raises(TimeoutError):
+            ctx['execute']()
+        with pytest.raises(workflow.ReconciliationRequired, match='External outcome'):
+            ctx['execute']()
+        assert not ctx['receipt'].exists()
+    else:
+        monkeypatch.setattr(workflow, '_publish_json_result', MagicMock(side_effect=OSError('offline')))
+        with pytest.raises(OSError, match='offline'):
+            ctx['execute']()
+        assert not ctx['receipt'].exists()
+        # A saved acceptance resumes via the guard's receipt-only path.
+        receipt = ctx['execute']()
+        assert receipt['document_id'] == 'DOC-1'
+        assert json.loads(ctx['receipt'].read_text()) == receipt
+    assert len(ctx['signed_bytes']) == 1
+    ctx['api'].documents_create.assert_called_once()
