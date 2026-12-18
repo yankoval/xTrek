@@ -124,7 +124,7 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
         if not production_order_id:
             production_order_id = _find_production_order_id_by_suz_order_id(key)
 
-        # The same production order provides both the virtual flag and the operator.
+        # The same production order provides the virtual flag and footer fields.
         prod_data = {}
         prod_orders_path = config.get('production_orders_path')
         if production_order_id and prod_orders_path:

@@ -49,7 +49,8 @@ def job(tmp_path, monkeypatch):
     (tmp_path / "config/templates/amica.json").write_text("{}")
     (tmp_path / "codes/E.json").write_text(json.dumps({"codes": CODES}))
     (tmp_path / "orders" / (ORDER + ".json")).write_text(json.dumps({
-        "PasportData": {"operator": "Горбачева Алина Николаевна"}, "Quantity": "999"}))
+        "PasportData": {"operator": "Горбачева Алина Николаевна",
+                        "Batch_number": "12.2028/01"}, "Quantity": "999"}))
     return storage.tags, uploads
 
 
@@ -78,7 +79,7 @@ def test_shared_flags(tmp_path, job, footer, header):
         assert not page.findall("VariableExpression")
     if footer:
         obj = page.find("VariableExpression[Alias='JOB']")
-        assert obj.findtext(".//Result/Const") == f"GorbaAN\n{ORDER}\n2"
+        assert obj.findtext(".//Result/Const") == f"GorbaAN\n{ORDER}\n12.2028/01\n2"
         assert obj.findtext("IsTransparent") == "false"
         assert obj.findtext("IsAutoWrap") == "false"
         assert obj.findtext("Text/Alignment_H") == "Left"
@@ -141,3 +142,10 @@ def test_virtual_job_no_service_pages(tmp_path, job):
     (tmp_path / "orders" / (ORDER + ".json")).write_text('{"virtual":true}')
     assert prn_util.generate_prn_files("E") == "E"
     assert not uploads and tags["print-status"] == "not-printed"
+
+
+def test_missing_series_keeps_three_lines(tmp_path, job):
+    (tmp_path / "orders" / (ORDER + ".json")).write_text('{"PasportData": {}}')
+    assert prn_util.generate_prn_files("E") == "E"
+    xml = ET.parse(tmp_path / "jobs/E.vdf")
+    assert xml.findtext(".//Result/Const") == f"NA\n{ORDER}\n2"
