@@ -260,6 +260,9 @@ def guarded(operation, *, input_path=None, resume=None, cache_none=False, config
             input_hash = None
             if source:
                 input_hash = fingerprint(get_storage(source, config.get('s3_config')).read_text(source))
+                expected = bound.arguments.get('expected_source')
+                if expected is not None and input_hash != fingerprint(json.dumps(expected)):
+                    raise OperationConflict('Source changed before operation acquisition')
             parameters = {name: bound.arguments[name] for name in
                           ('qty', 'group', 'contact', 'production_date', 'expiration_date',
                            'inn_override', 'participant_inn', 'ignore_duplicate', 'vdf_template_name',

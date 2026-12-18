@@ -509,7 +509,132 @@ def create_virtual_production_tasks(production_order_id: str, qty: int = 0):
         logger.error(f"[!] Ошибка в create_virtual_production_tasks: {e}")
         raise
 
-def process_incoming_task(s3_full_key: str):
+
+def preflight_product(full_key, source, config):
+    """A denied version must not acquire the key-based normalize-task guard.
+
+    A completed normalization must still go through its regular identity
+    check, without a later catalog or policy change rejecting an accepted job.
+    """
+    from .operation_state import OperationState
+    root = config['operation_state_path']
+    storage = get_storage(root, config.get('s3_config'))
+    guard = OperationState(storage, root, 'normalize-task', full_key)
+    stored = storage.read_lock_object(guard.path)
+    if stored and json.loads(stored[0]).get('phase') == 'complete':
+        return None
+    product = incoming_product(source, config)
+    if source.get('directMode') is True:
+        from .direct_mode import uuid_key, validate_document_size
+        from .chat_intake import InputRejected
+        if not product[2]:
+            raise RuntimeError('Catalog did not confirm direct product type')
+        normalized = dict(source, GtinType=product[0], TaskType=product[1],
+                          emissionDocumentId=uuid_key(source['emissionDocumentId']))
+        try:
+            validate_document_size(normalized)
+        except ValueError:
+            raise InputRejected('input_size') from None
+    return product
+
+
+def incoming_product(prod_data, config, storage=None, s3_path=None):
+    """Read-only admission before normalize-task for versioned inputs; legacy calls retain tags."""
+    normalized_gtin = prod_data['Gtin'].strip().zfill(14)
+    # 5. Определение ИНН владельца карточки товара.
+    # Для собственных GTIN обычно хватает локальной GS1-базы. Для linked
+    # GTIN, предоставленных по субаккаунту, префикс может отсутствовать
+    # локально, поэтому владельца карточки определяем через True API
+    # product/info с токеном текущего участника.
+    base_path = os.path.dirname(os.path.abspath(__file__))
+    db_path = os.path.join(base_path, 'gs1prefix_inn_db.json')
+    inn = get_inn_by_gtin(normalized_gtin, db_path=db_path)
+    participant_token = None
+
+    if not inn:
+        logger.warning(f"[*] GTIN {normalized_gtin} не найден в локальной базе GS1. Пробуем через True API...")
+        participant_token = _get_participant_token()
+        if participant_token:
+            temp_nk = NK(token=participant_token)
+            p_info = temp_nk.product_info(normalized_gtin)
+            if p_info:
+                inn = p_info.get('inn')
+                if inn:
+                    logger.info(f"[*] ИНН {inn} определен через True API для GTIN {normalized_gtin}")
+
+    if not inn:
+        logger.error(f"[!] Не удалось определить ИНН для GTIN {normalized_gtin}")
+        if storage is not None:
+            storage.set_tags(s3_path, {'status': 'error', 'error': 'Gtin_not_found'})
+        raise ValueError(f"INN not found for GTIN {normalized_gtin}")
+
+    org_manager = OrganizationManager(os.path.join(base_path, 'my_orgs'))
+    token_processor = TokenProcessor(org_manager=org_manager)
+    token = token_processor.get_token_value_for(inn, purpose='true_api')
+
+    # У участника может не быть токен True API владельца карточки linked GTIN. При
+    # этом его собственный токен True API имеет право читать предоставленную карточку,
+    # поэтому используем participant_token только как fallback доступа к НК.
+    if not token and participant_token:
+        logger.info(f"[*] токен True API владельца карточки {inn} не найден, используем токен участника для доступа к linked GTIN")
+        token = participant_token
+
+    if not token:
+        raise ValueError(f"токен True API для ИНН {inn} не найден")
+
+    nk = NK(token=token, token_refresher=lambda: token_processor.refresh_token_for(inn, 'true_api'))
+    feed = get_product_info_robust(nk, normalized_gtin)
+
+    if feed is None:
+        logger.error(f"[!] Ошибка связи с NK для GTIN {normalized_gtin}")
+        raise ValueError(f"NK API error or connection failed for GTIN {normalized_gtin}")
+
+    if not feed.get('result') and storage is None:
+        raise RuntimeError('Catalog result unavailable')
+    if not feed.get('result'):
+        logger.error(f"[!] GTIN {normalized_gtin} не найден в NK")
+        if storage is not None:
+            storage.set_tags(s3_path, {'status': 'error', 'error': 'Gtin_not_found'})
+        return
+
+    # Проверяем, является ли это набором (SET)
+    f_res = feed.get('result', [])
+    if isinstance(f_res, list) and len(f_res) > 0:
+        f_res = f_res[0]
+
+    is_set = f_res.get('is_set', False)
+    allowed_gtins = {str(x).strip().zfill(14) for x in (config.get('allowed_gtins') or []) if str(x).strip()}
+    unit_enabled_inns = {str(x).strip() for x in (config.get('unit_enabled_inns') or []) if str(x).strip()}
+    pasport = prod_data.get('PasportData', {})
+    manufacturer_inn = str(
+        prod_data.get('Manufacturer_inn') or pasport.get('Manufacturer_inn') or ''
+    ).strip()
+
+    gtin_type = "SET" if is_set else "UNIT"
+    task_type = "agg-set-virtual" if is_set else "agg-unit"
+
+    if not is_set and prod_data.get('directMode') is not True:
+        if normalized_gtin in allowed_gtins:
+            logger.info(f"[*] GTIN {normalized_gtin} является UNIT, но разрешен фильтром allowed_gtins. Продолжаем.")
+        elif manufacturer_inn and manufacturer_inn in unit_enabled_inns:
+            logger.info(f"[*] GTIN {normalized_gtin} является UNIT, но ИНН производителя {manufacturer_inn} разрешен фильтром unit_enabled_inns. Продолжаем.")
+        elif inn and str(inn) in unit_enabled_inns:
+            logger.info(f"[*] GTIN {normalized_gtin} является UNIT, но ИНН владельца GTIN {inn} разрешен фильтром unit_enabled_inns. Продолжаем.")
+        else:
+            logger.info(f"[*] GTIN {normalized_gtin} не является набором (is_set=False), не входит в allowed_gtins и не разрешен по ИНН. Пропуск.")
+            if _vbg_diagnostics_enabled(config):
+                _log_vbg_gtin_diagnostics(normalized_gtin)
+            if storage is None:
+                if is_set is not False or 'is_set' not in f_res:
+                    raise RuntimeError('Catalog did not confirm product type')
+                from .chat_intake import InputRejected
+                raise InputRejected('input_unit')
+            return None
+
+    return gtin_type, task_type, type(f_res.get('is_set')) is bool
+
+
+def process_incoming_task(s3_full_key: str, *, prepared_product=None, expected_source=None):
     """
     Принимает задание на производство, фильтрует, нормализует и сохраняет.
     s3_full_key: bucket/folder/key
@@ -553,6 +678,8 @@ def process_incoming_task(s3_full_key: str):
             storage.set_tags(s3_path, {'status': 'error', 'error': 'format'})
             raise
 
+        if expected_source is not None and prod_data != expected_source:
+            raise OperationConflict('Incoming version changed during normalization')
         mandatory_fields = ['Gtin', 'PasportData']
         for field in mandatory_fields:
             if field not in prod_data:
@@ -579,78 +706,14 @@ def process_incoming_task(s3_full_key: str):
         # Сохраняем исходное значение (включая отсутствие поля), не превращая его
         # в ноль: downstream emission должен быть пропущен, а pallet SSCC выдан.
 
-        # 5. Определение ИНН владельца карточки товара.
-        # Для собственных GTIN обычно хватает локальной GS1-базы. Для linked
-        # GTIN, предоставленных по субаккаунту, префикс может отсутствовать
-        # локально, поэтому владельца карточки определяем через True API
-        # product/info с токеном текущего участника.
-        base_path = os.path.dirname(os.path.abspath(__file__))
-        db_path = os.path.join(base_path, 'gs1prefix_inn_db.json')
-        inn = get_inn_by_gtin(normalized_gtin, db_path=db_path)
-        participant_token = None
-
-        if not inn:
-            logger.warning(f"[*] GTIN {normalized_gtin} не найден в локальной базе GS1. Пробуем через True API...")
-            participant_token = _get_participant_token()
-            if participant_token:
-                temp_nk = NK(token=participant_token)
-                p_info = temp_nk.product_info(normalized_gtin)
-                if p_info:
-                    inn = p_info.get('inn')
-                    if inn:
-                        logger.info(f"[*] ИНН {inn} определен через True API для GTIN {normalized_gtin}")
-
-        if not inn:
-            logger.error(f"[!] Не удалось определить ИНН для GTIN {normalized_gtin}")
-            storage.set_tags(s3_path, {'status': 'error', 'error': 'Gtin_not_found'})
-            raise ValueError(f"INN not found for GTIN {normalized_gtin}")
-
-        org_manager = OrganizationManager(os.path.join(base_path, 'my_orgs'))
-        token_processor = TokenProcessor(org_manager=org_manager)
-        token = token_processor.get_token_value_for(inn, purpose='true_api')
-
-        # У участника может не быть токен True API владельца карточки linked GTIN. При
-        # этом его собственный токен True API имеет право читать предоставленную карточку,
-        # поэтому используем participant_token только как fallback доступа к НК.
-        if not token and participant_token:
-            logger.info(f"[*] токен True API владельца карточки {inn} не найден, используем токен участника для доступа к linked GTIN")
-            token = participant_token
-
-        if not token:
-            raise ValueError(f"токен True API для ИНН {inn} не найден")
-
-        nk = NK(token=token, token_refresher=lambda: token_processor.refresh_token_for(inn, 'true_api'))
-        feed = get_product_info_robust(nk, normalized_gtin)
-
-        if feed is None:
-            logger.error(f"[!] Ошибка связи с NK для GTIN {normalized_gtin}")
-            raise ValueError(f"NK API error or connection failed for GTIN {normalized_gtin}")
-
-        if not feed.get('result'):
-            logger.error(f"[!] GTIN {normalized_gtin} не найден в NK")
-            storage.set_tags(s3_path, {'status': 'error', 'error': 'Gtin_not_found'})
-            return
-
-        # Проверяем, является ли это набором (SET)
-        f_res = feed.get('result', [])
-        if isinstance(f_res, list) and len(f_res) > 0:
-            f_res = f_res[0]
-
-        is_set = f_res.get('is_set', False)
-        allowed_gtins = {str(x).strip().zfill(14) for x in (config.get('allowed_gtins') or []) if str(x).strip()}
-        unit_enabled_inns = {str(x).strip() for x in (config.get('unit_enabled_inns') or []) if str(x).strip()}
-        pasport = prod_data.get('PasportData', {})
-        manufacturer_inn = str(
-            prod_data.get('Manufacturer_inn') or pasport.get('Manufacturer_inn') or ''
-        ).strip()
-
-        gtin_type = "SET" if is_set else "UNIT"
-        task_type = "agg-set-virtual" if is_set else "agg-unit"
-
+        product = prepared_product or incoming_product(prod_data, config, storage, s3_path)
+        if product is None:
+            return None
+        gtin_type, task_type, explicit_type = product
         if prod_data.get('directMode') is True:
             from .direct_mode import validate_direct_task, uuid_key, validate_document_size
             validate_direct_task(prod_data)
-            if type(f_res.get('is_set')) is not bool:
+            if not explicit_type:
                 raise ValueError('NK did not confirm UNIT/SET type')
             prod_data['GtinType'] = gtin_type
             prod_data['TaskType'] = task_type
@@ -663,19 +726,6 @@ def process_incoming_task(s3_full_key: str):
             publish_once(get_storage(target_path, s3_config), target_path,
                          validate_document_size(prod_data))
             return production_order_id
-
-        if not is_set:
-            if normalized_gtin in allowed_gtins:
-                logger.info(f"[*] GTIN {normalized_gtin} является UNIT, но разрешен фильтром allowed_gtins. Продолжаем.")
-            elif manufacturer_inn and manufacturer_inn in unit_enabled_inns:
-                logger.info(f"[*] GTIN {normalized_gtin} является UNIT, но ИНН производителя {manufacturer_inn} разрешен фильтром unit_enabled_inns. Продолжаем.")
-            elif inn and str(inn) in unit_enabled_inns:
-                logger.info(f"[*] GTIN {normalized_gtin} является UNIT, но ИНН владельца GTIN {inn} разрешен фильтром unit_enabled_inns. Продолжаем.")
-            else:
-                logger.info(f"[*] GTIN {normalized_gtin} не является набором (is_set=False), не входит в allowed_gtins и не разрешен по ИНН. Пропуск.")
-                if _vbg_diagnostics_enabled(config):
-                    _log_vbg_gtin_diagnostics(normalized_gtin)
-                return None
 
         # 6. Выгрузка
         prod_data['GtinType'] = gtin_type

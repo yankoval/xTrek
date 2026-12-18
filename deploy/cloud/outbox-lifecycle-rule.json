@@ -1,0 +1,6 @@
+{
+  "ID": "xtrek-chat-outbox-7-days",
+  "Status": "Enabled",
+  "Filter": { "Prefix": "outbox/" },
+  "Expiration": { "Days": 7 }
+}
