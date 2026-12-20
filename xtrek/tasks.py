@@ -1143,6 +1143,23 @@ for _route_name in tuple(name for name in globals() if name.startswith('logic_')
                                                                       'logic_update_agg'),
                                      config_loader=lambda name: config)(globals()[_route_name])
 
+# Relative delays: recheck 5 and 15 minutes after the first negative pair.
+_CATALOG_RECHECKS = (300, 600)
+
+
+def _retry_catalog(task, original, misses):
+    # Keep the original broker envelope, including its event identity. Legacy
+    # retries must revalidate their LIST version instead of bypassing cutoff.
+    retry_data = dict(original, catalog_misses=misses + 1)
+    try:
+        raise task.retry(args=(), kwargs={'data': retry_data},
+                         countdown=_CATALOG_RECHECKS[misses], max_retries=None)
+    except Retry:
+        raise
+    except Exception:
+        raise Reject('Catalog retry was not published', requeue=True) from None
+
+
 def _retry_terminal_persistence(task, data, category, facts=None):
     kwargs = {'data': data, 'terminal_failure': category}
     if facts is not None:
@@ -1396,6 +1413,15 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
             return "Skipped: No match"
 
     except Exception as e:
+        if isinstance(e, chat_intake.CatalogMiss) and stop and stop.input:
+            # Celery retries also count outages and old deliveries. Count only
+            # explicit 404 + empty True API pairs on this source version.
+            misses = original.get('catalog_misses', 0)
+            if type(misses) is not int or not 0 <= misses <= len(_CATALOG_RECHECKS):
+                misses = 0
+            if misses < len(_CATALOG_RECHECKS):
+                return _retry_catalog(self, original, misses)
+            e = chat_intake.InputRejected('input_gtin_not_found')
         category = classify(e, retries=getattr(getattr(self, 'request', None), 'retries', 0),
                             retry_limit=200)
         if isinstance(e, chat_intake.InputRejected):
