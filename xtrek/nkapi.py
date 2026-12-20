@@ -220,11 +220,14 @@ class NK:
             data = response.json()
             results = data.get("results") or []
             if not results:
-                if (data.get("results") == [] and str(data.get("total")) == "0"
-                        and data.get("errorCode") in ("", None)
-                        and not any(data.get(k) for k in ("errors", "error", "errorMessage"))):
+                # Only the observed empty success is evidence. HTTP 200 may
+                # also carry code=403/message="access denied" or another error.
+                if (data == {"results": [], "total": 0, "errorCode": ""}
+                        and type(data["total"]) is int):
                     self.empty_info_gtin = gtin
-                logger.info(f"GTIN {gtin}: product/info не вернул карточку")
+                    logger.info(f"GTIN {gtin}: product/info не вернул карточку")
+                else:
+                    logger.warning("GTIN %s: неоднозначный ответ product/info, отсутствие карточки не подтверждено", gtin)
                 return None
 
             return results[0]
@@ -382,7 +385,7 @@ class NK:
         logger.info(f"Status: {response.status_code}")
 
         if response.status_code != 200:
-            if response.status_code == 404:
+            if response.status_code == 404 and not response.content.strip():
                 self.feed_404_gtin = gtin
             logger.error(f"Ошибка API: {response.status_code}")
             return None

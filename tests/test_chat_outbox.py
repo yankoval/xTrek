@@ -579,8 +579,8 @@ def catalog(monkeypatch):
     monkeypatch.setattr(creation, 'get_inn_by_gtin', lambda *a, **kw: '1234567890')
     monkeypatch.setattr(creation, 'NK', lambda **kw: client)
 
-    def lookup(feed_status=404, info_status=200, body=EMPTY_CARD):
-        feed = MagicMock(status_code=feed_status)
+    def lookup(feed_status=404, info_status=200, body=EMPTY_CARD, feed_body=b''):
+        feed = MagicMock(status_code=feed_status, content=feed_body)
         feed.json.return_value = {'result': []}
         info = MagicMock(status_code=info_status)
         info.json.return_value = body
@@ -594,6 +594,10 @@ def catalog(monkeypatch):
     (503, 200, EMPTY_CARD), (200, 200, EMPTY_CARD), (404, 503, EMPTY_CARD),
     (404, 200, {}), (404, 200, dict(EMPTY_CARD, errorCode='access_denied')),
     (404, 200, dict(EMPTY_CARD, total=1)), (404, 200, dict(EMPTY_CARD, results=None)),
+    (404, 403, EMPTY_CARD), (404, 401, EMPTY_CARD),
+    (404, 200, {'results': [], 'total': 0, 'code': 403, 'message': 'access denied'}),
+    (404, 200, dict(EMPTY_CARD, code='403')), (404, 200, dict(EMPTY_CARD, message='Access Denied')),
+    (404, 200, dict(EMPTY_CARD, total=False)), (404, 200, {'results': [], 'total': 0}),
 ])
 def test_catalog_technical_or_ambiguous_is_not_a_miss(catalog, feed, info, body):
     with pytest.raises(chat_intake.CatalogMiss):
@@ -601,6 +605,22 @@ def test_catalog_technical_or_ambiguous_is_not_a_miss(catalog, feed, info, body)
     with pytest.raises(ValueError) as err:
         catalog(feed, info, body)
     assert not isinstance(err.value, chat_intake.InputRejected)
+
+
+def test_catalog_404_with_denial_body_is_not_a_miss(catalog):
+    with pytest.raises(ValueError) as err:
+        catalog(feed_body=b'access denied')
+    assert not isinstance(err.value, chat_intake.InputRejected)
+
+
+def test_access_denied_after_two_misses_does_not_stop_order(case, legacy, catalog):
+    task, old, _, business = legacy
+    tid, _ = catalog_event(case, old)
+    business.side_effect = lambda *a, **kw: catalog(body=dict(EMPTY_CARD, code=403, message='access denied'))
+    data = dict(old, catalog_misses=2)
+    assert task.apply(args=[data], task_id=tid, retries=250).state == 'RETRY'
+    assert not case[1].objects
+    assert case[1].tags[old['bucket'], KEY] == {'keep': 'value'}
 
 
 def test_catalog_fallback_card_is_accepted(catalog):
@@ -654,6 +674,7 @@ def test_catalog_stop_routes_once_after_two_rechecks(case, legacy, catalog, monk
     assert doc['category'] == 'input_gtin_not_found'
     assert doc['chat_id'] == (destination if operator else CHAT)
     assert GTIN in doc['text'] and 'Национальном каталоге' in doc['text']
+    assert 'новый UUID' in doc['text']
     assert 'not-for-chat' not in doc['text']
     transport = MagicMock()
     transport.find.side_effect = [None, MID]
