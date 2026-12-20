@@ -275,8 +275,9 @@ def test_detailed_logging_never_contains_token_value(tmp_path, orgs_dir, caplog)
     assert secret not in caplog.text
 
 
-def test_nk_reloads_token_and_retries_safe_request_once():
-    unauthorized = MagicMock(status_code=401)
+@pytest.mark.parametrize('status', [401, 403])
+def test_nk_reloads_token_and_retries_safe_request_once(status):
+    unauthorized = MagicMock(status_code=status)
     success = MagicMock(status_code=200)
     refresher = MagicMock(return_value="new-jwt")
     api = NK(token="old-jwt", token_refresher=refresher)

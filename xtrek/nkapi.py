@@ -50,6 +50,10 @@ class NK:
         self.apikey = apikey or os.getenv("API_KEY")
         self.sandbox = sandbox
         self.token_refresher = token_refresher
+        # Per-client evidence for a paired catalog lookup. Neither None nor
+        # an empty/invalid HTTP body alone is proof that a card is missing.
+        self.feed_404_gtin = None
+        self.empty_info_gtin = None
 
         if not self.token and not self.apikey:
             raise ValueError("Не найден ни token, ни apikey. "
@@ -195,6 +199,7 @@ class NK:
         """
         Метод «/v4/true-api/product/info» возвращает расширенную информацию о товаре.
         """
+        self.empty_info_gtin = None
         url = f"{self._true_api_base_url()}/product/info"
         payload = {"gtins": [gtin], "rdInfo": rd_info}
 
@@ -215,7 +220,14 @@ class NK:
             data = response.json()
             results = data.get("results") or []
             if not results:
-                logger.info(f"GTIN {gtin}: product/info не вернул карточку")
+                # Only the observed empty success is evidence. HTTP 200 may
+                # also carry code=403/message="access denied" or another error.
+                if (data == {"results": [], "total": 0, "errorCode": ""}
+                        and type(data["total"]) is int):
+                    self.empty_info_gtin = gtin
+                    logger.info(f"GTIN {gtin}: product/info не вернул карточку")
+                else:
+                    logger.warning("GTIN %s: неоднозначный ответ product/info, отсутствие карточки не подтверждено", gtin)
                 return None
 
             return results[0]
@@ -358,6 +370,7 @@ class NK:
     # Метод 1: Получить карточку с расширенной информацией по GTIN (v3/feed-product)
     # ---------------------------
     def feedProduct(self, gtin: str):
+        self.feed_404_gtin = self.empty_info_gtin = None
         url = f"{self.base_url}/v3/feed-product"
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         params = {"gtin": gtin, "format": "json"}
@@ -372,6 +385,8 @@ class NK:
         logger.info(f"Status: {response.status_code}")
 
         if response.status_code != 200:
+            if response.status_code == 404 and not response.content.strip():
+                self.feed_404_gtin = gtin
             logger.error(f"Ошибка API: {response.status_code}")
             return None
 

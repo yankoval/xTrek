@@ -225,19 +225,29 @@ class Stop:
             else:
                 if not max_routing.routing_cutoff():
                     raise RuntimeError('Shared routing disabled')
+                # Even a pre-routing upload may now be stopped for a missing
+                # card. Freeze the routing revision at this stop, not at retry.
+                routing_time = self.input['LastModified']
+                if (category == 'input_gtin_not_found'
+                        and chat_intake.instant(routing_time) < chat_intake.instant(max_routing.routing_cutoff())):
+                    routing_time = doc['created_at']
                 route['chat_id'] = max_routing.route_chat(
                     self.storage.s3, self.bucket, self.relative,
-                    chat_intake.instant(self.input['LastModified']),
+                    chat_intake.instant(routing_time),
                     source={'PasportData': {'operator': ctx.get('operator')}})
             name = display_value(self.relative.rsplit('/', 1)[-1].removesuffix('.json'), 180)
             doc.update(document_type='production_task', document_id=name,
                        source_event_id=self.input['id'], source_time=self.input['LastModified'])
-            lines = ['Производственное задание не принято.']
+            missing_card = category == 'input_gtin_not_found'
+            lines = ['🔴 Обработка задания остановлена.' if missing_card else 'Производственное задание не принято.']
             if not chat_intake.input_enabled(self.input['LastModified']):
                 lines.append('Отказ по старой загрузке. Если задание уже исправлено, повторять выгрузку не нужно.')
             if not ctx.get('restricted'):
                 doc.update(article=ctx['article'], batch=ctx['batch'], gtin=ctx['gtin'])
-                lines.append(f"Артикул {ctx['article']} • Партия {ctx['batch']} • GTIN {ctx['gtin']}")
+                if missing_card:
+                    lines.extend([f"Арт. {ctx['article']}", f"Партия {ctx['batch']}", f"GTIN {ctx['gtin']}"])
+                else:
+                    lines.append(f"Артикул {ctx['article']} • Партия {ctx['batch']} • GTIN {ctx['gtin']}")
             lines.extend([chat_intake.REASONS[category], 'ID задания ' + name,
                           'Загрузка ' + doc['source_time'], 'Обращение ' + self.event_id[:16]])
             doc['text'] = '\n'.join(lines)

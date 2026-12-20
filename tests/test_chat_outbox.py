@@ -564,6 +564,176 @@ def test_recovered_catalog_failure_keeps_retrying(case, legacy):
     assert not storage.objects
 
 
+GTIN = '04610117674627'
+EMPTY_CARD = {'results': [], 'total': 0, 'errorCode': ''}
+
+
+@pytest.fixture
+def catalog(monkeypatch):
+    from xtrek import create_emission_task_sample as creation
+    from xtrek.nkapi import NK
+
+    client = NK(token='offline')
+    monkeypatch.setattr(creation, 'OrganizationManager', MagicMock())
+    monkeypatch.setattr(creation, 'TokenProcessor', MagicMock())
+    monkeypatch.setattr(creation, 'get_inn_by_gtin', lambda *a, **kw: '1234567890')
+    monkeypatch.setattr(creation, 'NK', lambda **kw: client)
+
+    def lookup(feed_status=404, info_status=200, body=EMPTY_CARD, feed_body=b''):
+        feed = MagicMock(status_code=feed_status, content=feed_body)
+        feed.json.return_value = {'result': []}
+        info = MagicMock(status_code=info_status)
+        info.json.return_value = body
+        client._request = MagicMock(side_effect=[feed, info])
+        return creation.incoming_product(dict(RAW, Gtin=GTIN), {})
+    return lookup
+
+
+@pytest.mark.parametrize('feed,info,body', [
+    (403, 200, EMPTY_CARD), (401, 200, EMPTY_CARD), (429, 200, EMPTY_CARD),
+    (503, 200, EMPTY_CARD), (200, 200, EMPTY_CARD), (404, 503, EMPTY_CARD),
+    (404, 200, {}), (404, 200, dict(EMPTY_CARD, errorCode='access_denied')),
+    (404, 200, dict(EMPTY_CARD, total=1)), (404, 200, dict(EMPTY_CARD, results=None)),
+    (404, 403, EMPTY_CARD), (404, 401, EMPTY_CARD),
+    (404, 200, {'results': [], 'total': 0, 'code': 403, 'message': 'access denied'}),
+    (404, 200, dict(EMPTY_CARD, code='403')), (404, 200, dict(EMPTY_CARD, message='Access Denied')),
+    (404, 200, dict(EMPTY_CARD, total=False)), (404, 200, {'results': [], 'total': 0}),
+])
+def test_catalog_technical_or_ambiguous_is_not_a_miss(catalog, feed, info, body):
+    with pytest.raises(chat_intake.CatalogMiss):
+        catalog()
+    with pytest.raises(ValueError) as err:
+        catalog(feed, info, body)
+    assert not isinstance(err.value, chat_intake.InputRejected)
+
+
+def test_catalog_404_with_denial_body_is_not_a_miss(catalog):
+    with pytest.raises(ValueError) as err:
+        catalog(feed_body=b'access denied')
+    assert not isinstance(err.value, chat_intake.InputRejected)
+
+
+def test_access_denied_after_two_misses_does_not_stop_order(case, legacy, catalog):
+    task, old, _, business = legacy
+    tid, _ = catalog_event(case, old)
+    business.side_effect = lambda *a, **kw: catalog(body=dict(EMPTY_CARD, code=403, message='access denied'))
+    data = dict(old, catalog_misses=2)
+    assert task.apply(args=[data], task_id=tid, retries=250).state == 'RETRY'
+    assert not case[1].objects
+    assert case[1].tags[old['bucket'], KEY] == {'keep': 'value'}
+
+
+def test_catalog_fallback_card_is_accepted(catalog):
+    assert catalog(body={'results': [{'isSet': True, 'gtin': GTIN}]})[0] == 'SET'
+
+
+def catalog_event(case, old, operator='Alice'):
+    _, storage, _, _ = case
+    storage.reset_source(dict(RAW, Gtin=GTIN, PasportData=dict(RAW['PasportData'], operator=operator)))
+    tid = event_identity(old['bucket'], KEY, storage.obj, ())
+    return tid, chat_outbox.input_identity(tid)
+
+
+@pytest.mark.parametrize('is_old,operator', [(True, 'Alice'), (False, 'Alice'), (False, None)])
+def test_catalog_stop_routes_once_after_two_rechecks(case, legacy, catalog, monkeypatch, is_old, operator):
+    cfg, storage, _, _ = case
+    task, old, _, business = legacy
+    tid, event_id = catalog_event(case, old, operator)
+    destination = '-82515704780179'
+    get = storage.get_object
+
+    def read(Bucket, Key, **kw):
+        if Key == 'config/max-routing.json':
+            rules = {'default_chat': CHAT, 'operators': {'Alice': destination}}
+            return {'Body': BytesIO(json.dumps(rules).encode())}
+        return get(Bucket, Key, **kw)
+
+    monkeypatch.setattr(storage, 'get_object', read)
+    if is_old:
+        monkeypatch.setenv('XTREK_MAX_ROUTING_FROM_UTC', '2026-12-18T12:00:00Z')
+        data = old
+    else:
+        monkeypatch.setenv('XTREK_INPUT_FEEDBACK_FROM_UTC', '2026-12-18T10:00:00Z')
+        entry = input_envelope(old['bucket'], KEY, storage.obj, '', old['bucket'])
+        data = dict(old, input_event=dict(entry, read_version='version'))
+    business.side_effect = lambda *a, **kw: catalog()
+    for i, delay in enumerate([300, 600]):
+        assert task.apply(args=[data], task_id=tid, retries=245+i).state == 'RETRY'
+        assert task.retry.call_args.kwargs['countdown'] == delay
+        data = task.retry.call_args.kwargs['kwargs']['data']
+        assert data['catalog_misses'] == i+1
+        assert not storage.objects
+    for _ in range(2):
+        assert isinstance(task.apply(args=[data], task_id=tid, retries=247).result, TerminalRecorded)
+    assert business.call_count == 3
+    assert storage.tags[old['bucket'], KEY] == dict(
+        keep='value', status='error', error='gtin_not_found', outbox='created:' + event_id)
+    key = 'outbox/' + event_id + '.json'
+    raw = storage.objects['s3://input-bucket/' + key][0]
+    doc = delivery.verify(raw, event_id)
+    assert doc['category'] == 'input_gtin_not_found'
+    assert doc['chat_id'] == (destination if operator else CHAT)
+    assert GTIN in doc['text'] and 'Национальном каталоге' in doc['text']
+    assert 'новый UUID' in doc['text']
+    assert 'not-for-chat' not in doc['text']
+    transport = MagicMock()
+    transport.find.side_effect = [None, MID]
+    for _ in range(2):
+        assert delivery.send_one(cfg, key, storage=storage, transport_factory=lambda r: transport) == 'CONFIRMED'
+    transport.post.assert_called_once()
+
+
+def test_catalog_recovers_before_final_rejection(case, legacy):
+    task, old, _, business = legacy
+    tid, _ = catalog_event(case, old)
+    business.side_effect = [chat_intake.CatalogMiss(), 'created']
+    assert task.apply(args=[old], task_id=tid, retries=500).state == 'RETRY'
+    kwargs = task.retry.call_args.kwargs['kwargs']
+    assert task.apply(kwargs=kwargs, task_id=tid, retries=501).successful()
+    assert business.call_count == 2 and not case[1].objects
+
+
+def test_catalog_stop_recovers_only_outbox_after_storage_error(case, legacy, monkeypatch):
+    _, storage, _, _ = case
+    task, old, _, business = legacy
+    tid, event_id = catalog_event(case, old)
+    business.side_effect = chat_intake.CatalogMiss()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(storage, 'write_lock_object', MagicMock(side_effect=OSError()))
+        result = task.apply(args=[dict(old, catalog_misses=2)], task_id=tid, retries=100)
+        assert result.state == 'RETRY'
+    intent = task.retry.call_args.kwargs['kwargs']
+    assert intent['terminal_failure'] == 'input_gtin_not_found'
+    assert isinstance(task.apply(kwargs=intent, task_id=tid, retries=101).result, TerminalRecorded)
+    business.assert_called_once()
+    assert storage.tags[old['bucket'], KEY]['outbox'] == 'created:' + event_id
+
+
+def test_catalog_retry_does_not_reject_changed_file(case, legacy):
+    task, old, _, business = legacy
+    tid, _ = catalog_event(case, old)
+    business.side_effect = chat_intake.CatalogMiss()
+    assert task.apply(args=[old], task_id=tid, retries=1).state == 'RETRY'
+    case[1].reset_source(dict(RAW, Gtin='1'))
+    kwargs = task.retry.call_args.kwargs['kwargs']
+    assert task.apply(kwargs=kwargs, task_id=tid, retries=2).result == 'Skipped: legacy input replaced'
+    business.assert_called_once()
+    assert not case[1].objects
+
+
+def test_catalog_real_celery_retry_envelope(case, legacy, monkeypatch):
+    task, old, _, business = legacy
+    tid, _ = catalog_event(case, old)
+    business.side_effect = chat_intake.CatalogMiss()
+    # Celery eager mode runs retry signatures immediately, including their
+    # serialized arguments. No RabbitMQ or sleeping is necessary.
+    from celery import Task
+    monkeypatch.setattr(task, 'retry', Task.retry.__get__(task))
+    result = task.apply(args=[old], task_id=tid, retries=99)
+    assert isinstance(result.result, TerminalRecorded)
+    assert business.call_count == 3
+
+
 def test_legacy_rejection_retries_persistence_only(case, legacy, monkeypatch):
     cfg, storage, stop, data = case
     task, old, tid, business = legacy

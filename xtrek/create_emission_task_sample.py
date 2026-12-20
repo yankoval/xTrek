@@ -586,6 +586,10 @@ def incoming_product(prod_data, config, storage=None, s3_path=None):
     feed = get_product_info_robust(nk, normalized_gtin)
 
     if feed is None:
+        if (storage is None and nk.feed_404_gtin == normalized_gtin
+                and nk.empty_info_gtin == normalized_gtin):
+            from .chat_intake import CatalogMiss
+            raise CatalogMiss('Catalog card not found')
         logger.error(f"[!] Ошибка связи с NK для GTIN {normalized_gtin}")
         raise ValueError(f"NK API error or connection failed for GTIN {normalized_gtin}")
 
