@@ -36,6 +36,7 @@ def test_direct_set_chain_from_emission(monkeypatch, tmp_path, parent_first):
     nk=MagicMock()
     def product(g,*a,**kw):
         return {'result':[{'is_set':g==set_gtin,'good_name':'SYNTHETIC '+g,
+            'identified_by':[dict(type='gtin',value=g)],'good_signed':True,'good_status':'published',
             'owner_inn':'0000000000','good_attrs':[{'attr_id':13933,'attr_value':'3305900009'}]}]}
     nk.feedProduct.side_effect=product
     nk.get_set_by_gtin.return_value={'result':[{'is_set':True,'good_name':'SYNTHETIC SET',
@@ -147,8 +148,11 @@ def test_direct_type_uses_shared_catalog_resolution(monkeypatch, flag, source):
     monkeypatch.setattr(flow,'get_storage',lambda *a:store)
     monkeypatch.setattr(flow,'get_inn_by_gtin',lambda *a,**k:'0000000000')
     monkeypatch.setattr(flow,'OrganizationManager',MagicMock());monkeypatch.setattr(flow,'TokenProcessor',MagicMock())
-    nk=MagicMock();nk.feedProduct.return_value={'result':[{'is_set':flag}]} if source=='feed' else None
-    nk.product_info.return_value={'isSet':flag,'gtin':data['Gtin']}
+    card = dict(is_set=flag, good_status='published', good_signed=True,
+                identified_by=[dict(type='gtin', value=data['Gtin'])])
+    nk=MagicMock();nk.feedProduct.return_value={'result':[card]} if source=='feed' else None
+    nk.feed_404_gtin = data['Gtin']
+    nk.product_info.return_value=dict(isSet=flag, gtin=data['Gtin'], goodStatus='published', goodSignedFlag=True)
     monkeypatch.setattr(flow,'NK',lambda **_:nk)
     published=MagicMock();monkeypatch.setattr(flow,'publish_once',published)
     if type(flag) is not bool:
@@ -157,8 +161,11 @@ def test_direct_type_uses_shared_catalog_resolution(monkeypatch, flag, source):
     else:
         flow.process_incoming_task('input/'+str(uuid4())+'.json')
         assert json.loads(published.call_args.args[2])['GtinType']==('SET' if flag else 'UNIT')
-        nk.feedProduct.assert_called_once_with(data['Gtin'])
-        if source=='fallback':nk.product_info.assert_called_once_with(data['Gtin'],rd_info=False)
+        if source=='fallback':
+            nk.feedProduct.assert_called_with(data['Gtin'], subaccount=True)
+            nk.product_info.assert_called_once_with(data['Gtin'], strict=True)
+        else:
+            nk.feedProduct.assert_called_once_with(data['Gtin'])
 
 
 def test_direct_readiness_resolves_participant_without_equipment(monkeypatch, tmp_path):

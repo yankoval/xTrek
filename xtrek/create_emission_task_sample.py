@@ -64,8 +64,8 @@ from .aggregate_operation_reports import (
 # Суть изменений:
 # - GTIN, доступный участнику через субаккаунт, может принадлежать карточке
 #   другого ИНН. Поэтому локальной GS1-базы недостаточно: если ИНН владельца
-#   карточки не найден локально, он определяется через True API product/info
-#   с токеном текущего участника.
+#   карточки не найден локально, при приёмке запрашиваем feed-product
+#   от имени участника. Черновик может отсутствовать в True API product/info.
 # - Если токен True API владельца карточки отсутствует, для чтения linked-карточки и
 #   разрешительных документов используется токен True API текущего участника. Это
 #   корректно для карточек, предоставленных участнику по субаккаунту.
@@ -540,79 +540,59 @@ def preflight_product(full_key, source, config):
 
 def incoming_product(prod_data, config, storage=None, s3_path=None):
     """Read-only admission before normalize-task for versioned inputs; legacy calls retain tags."""
+    from .chat_intake import CatalogMiss, InputRejected
+    from .input_catalog import admitted_card
+
     normalized_gtin = prod_data['Gtin'].strip().zfill(14)
-    # 5. Определение ИНН владельца карточки товара.
-    # Для собственных GTIN обычно хватает локальной GS1-базы. Для linked
-    # GTIN, предоставленных по субаккаунту, префикс может отсутствовать
-    # локально, поэтому владельца карточки определяем через True API
-    # product/info с токеном текущего участника.
-    base_path = os.path.dirname(os.path.abspath(__file__))
-    db_path = os.path.join(base_path, 'gs1prefix_inn_db.json')
-    inn = get_inn_by_gtin(normalized_gtin, db_path=db_path)
-    participant_token = None
-
-    if not inn:
-        logger.warning(f"[*] GTIN {normalized_gtin} не найден в локальной базе GS1. Пробуем через True API...")
-        participant_token = _get_participant_token()
-        if participant_token:
-            temp_nk = NK(token=participant_token)
-            p_info = temp_nk.product_info(normalized_gtin)
-            if p_info:
-                inn = p_info.get('inn')
-                if inn:
-                    logger.info(f"[*] ИНН {inn} определен через True API для GTIN {normalized_gtin}")
-
-    if not inn:
-        logger.error(f"[!] Не удалось определить ИНН для GTIN {normalized_gtin}")
-        if storage is not None:
-            storage.set_tags(s3_path, {'status': 'error', 'error': 'Gtin_not_found'})
-        raise ValueError(f"INN not found for GTIN {normalized_gtin}")
-
-    org_manager = OrganizationManager(os.path.join(base_path, 'my_orgs'))
-    token_processor = TokenProcessor(org_manager=org_manager)
-    token = token_processor.get_token_value_for(inn, purpose='true_api')
-
-    # У участника может не быть токен True API владельца карточки linked GTIN. При
-    # этом его собственный токен True API имеет право читать предоставленную карточку,
-    # поэтому используем participant_token только как fallback доступа к НК.
-    if not token and participant_token:
-        logger.info(f"[*] токен True API владельца карточки {inn} не найден, используем токен участника для доступа к linked GTIN")
-        token = participant_token
-
-    if not token:
-        raise ValueError(f"токен True API для ИНН {inn} не найден")
-
-    nk = NK(token=token, token_refresher=lambda: token_processor.refresh_token_for(inn, 'true_api'))
-    feed = get_product_info_robust(nk, normalized_gtin)
-
-    if feed is None:
-        if (storage is None and nk.feed_404_gtin == normalized_gtin
-                and nk.empty_info_gtin == normalized_gtin):
-            from .chat_intake import CatalogMiss
-            raise CatalogMiss('Catalog card not found')
-        logger.error(f"[!] Ошибка связи с NK для GTIN {normalized_gtin}")
-        raise ValueError(f"NK API error or connection failed for GTIN {normalized_gtin}")
-
-    if not feed.get('result') and storage is None:
-        raise RuntimeError('Catalog result unavailable')
-    if not feed.get('result'):
-        logger.error(f"[!] GTIN {normalized_gtin} не найден в NK")
-        if storage is not None:
-            storage.set_tags(s3_path, {'status': 'error', 'error': 'Gtin_not_found'})
-        return
-
-    # Проверяем, является ли это набором (SET)
-    f_res = feed.get('result', [])
-    if isinstance(f_res, list) and len(f_res) > 0:
-        f_res = f_res[0]
-
-    is_set = f_res.get('is_set', False)
-    allowed_gtins = {str(x).strip().zfill(14) for x in (config.get('allowed_gtins') or []) if str(x).strip()}
-    unit_enabled_inns = {str(x).strip() for x in (config.get('unit_enabled_inns') or []) if str(x).strip()}
     pasport = prod_data.get('PasportData', {})
     manufacturer_inn = str(
         prod_data.get('Manufacturer_inn') or pasport.get('Manufacturer_inn') or ''
     ).strip()
+    base_path = os.path.dirname(os.path.abspath(__file__))
+    db_path = os.path.join(base_path, 'gs1prefix_inn_db.json')
+    inn = get_inn_by_gtin(normalized_gtin, db_path=db_path)
+    org_manager = OrganizationManager(os.path.join(base_path, 'my_orgs'))
+    tokens = TokenProcessor(org_manager=org_manager)
+
+    # A GS1 prefix may name the participant holding the grant. For unknown
+    # prefixes ask the manufacturer directly, even if product/info is empty.
+    participant = str(pasport.get('Manufacturer_inn') or manufacturer_inn).strip()
+    account = inn or participant
+    token = tokens.get_token_value_for(account, purpose='true_api') if account else None
+    if not token and participant and participant != account:
+        account = participant
+        token = tokens.get_token_value_for(account, purpose='true_api')
+    probe = None
+    if not account:
+        # Older scan-only tasks may omit the manufacturer. Discover the owner
+        # using the original read-only fallback, never refresh as another INN.
+        probe = _get_participant_token()
+        if probe:
+            info = NK(token=probe).product_info(normalized_gtin, strict=True)
+            if info and info.get('gtin') == normalized_gtin and info.get('inn'):
+                inn = account = info['inn']
+                token = tokens.get_token_value_for(account, purpose='true_api')
+    if token:
+        nk = NK(token=token, token_refresher=lambda: tokens.refresh_token_for(account, 'true_api'))
+    elif probe and inn:
+        nk = NK(token=probe)
+    else:
+        raise ValueError('No participant token for catalog admission')
+
+    try:
+        card = admitted_card(nk, normalized_gtin)
+    except (CatalogMiss, InputRejected) as exc:
+        if storage is None:
+            raise
+        # Standalone legacy callers have no versioned outbox identity.
+        error = 'Gtin_not_found' if isinstance(exc, CatalogMiss) else exc.category.removeprefix('input_')
+        storage.set_tags(s3_path, {'status': 'error', 'error': error})
+        return None
+
+    inn = inn or card.get('producer_inn')
+    is_set = card['is_set']
+    allowed_gtins = {str(x).strip().zfill(14) for x in (config.get('allowed_gtins') or []) if str(x).strip()}
+    unit_enabled_inns = {str(x).strip() for x in (config.get('unit_enabled_inns') or []) if str(x).strip()}
 
     gtin_type = "SET" if is_set else "UNIT"
     task_type = "agg-set-virtual" if is_set else "agg-unit"
@@ -629,13 +609,10 @@ def incoming_product(prod_data, config, storage=None, s3_path=None):
             if _vbg_diagnostics_enabled(config):
                 _log_vbg_gtin_diagnostics(normalized_gtin)
             if storage is None:
-                if is_set is not False or 'is_set' not in f_res:
-                    raise RuntimeError('Catalog did not confirm product type')
-                from .chat_intake import InputRejected
                 raise InputRejected('input_unit')
             return None
 
-    return gtin_type, task_type, type(f_res.get('is_set')) is bool
+    return gtin_type, task_type, True
 
 
 def process_incoming_task(s3_full_key: str, *, prepared_product=None, expected_source=None):

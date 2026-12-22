@@ -100,7 +100,10 @@ def setup_flow(root, config, storage=None, journal=None):
     organization = SimpleNamespace(inn='7701234567', oms_id='TEST-OMS', connection_id='TEST-CON', name='synthetic')
     flow.OrganizationManager = lambda *args, **kwargs: SimpleNamespace(list=lambda: [organization], find=lambda **kw: organization)
     flow.TokenProcessor = lambda **kwargs: SimpleNamespace(get_token_value_for=lambda *a, **kw: 'SYNTHETIC', refresh_token_for=lambda *a, **kw: 'SYNTHETIC')
-    flow.NK = lambda **kwargs: SimpleNamespace(get_set_by_gtin=lambda gtin: {
+    flow.NK = lambda **kwargs: SimpleNamespace(
+        feedProduct=lambda gtin: {'result': [dict(is_set=gtin.endswith('1'), good_status='published',
+                                                   good_signed=True, identified_by=[dict(type='gtin', value=gtin)])]},
+        get_set_by_gtin=lambda gtin: {
         'result': [{'is_set': gtin.endswith('1'), 'set_gtins': [
             {'gtin': '04600000000002', 'quantity': 2},
             {'gtin': '04600000000003', 'quantity': 1}]}]})

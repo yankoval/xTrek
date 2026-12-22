@@ -4,6 +4,11 @@ from unittest.mock import MagicMock, patch
 from xtrek.nkapi import NK
 from xtrek.suz_api_models import GtinDocument
 
+def published(gtin, is_set=False):
+    return {"result": [{"is_set": is_set, "good_status": "published", "good_signed": True,
+                        "identified_by": [{"type": "gtin", "value": gtin}]}]}
+
+
 @patch("xtrek.create_emission_task_sample.load_config")
 @patch("xtrek.create_emission_task_sample.get_storage")
 @patch("xtrek.create_emission_task_sample.get_inn_by_gtin")
@@ -31,13 +36,14 @@ def test_process_incoming_task_fallback_to_product_info(mock_token_proc, mock_or
     mock_get_inn.return_value = "7733154124"
     mock_nk_inst = mock_nk.return_value
 
-    # 1. feedProduct returns None (e.g. on 403)
+    # 1. Both feed lookups returned empty 404s.
     mock_nk_inst.feedProduct.return_value = None
+    mock_nk_inst.feed_404_gtin = "04680328040887"
 
     # 2. product_info returns valid data
     mock_nk_inst.product_info.return_value = {
         "gtin": "04680328040887",
-        "name": "Fallback Product",
+        "name": "Fallback Product", "goodStatus": "published", "goodSignedFlag": True,
         "inn": "7733154124",
         "isSet": False,
         "tnVedCode10": "3305900009"
@@ -72,7 +78,9 @@ def test_process_incoming_task_preserves_unlimited_quantity(quantity_state, monk
     monkeypatch.setattr(module, "get_inn_by_gtin", lambda *_, **__: "7733154124")
     monkeypatch.setattr(module, "OrganizationManager", lambda *_args, **_kwargs: object())
     monkeypatch.setattr(module, "TokenProcessor", lambda *_args, **_kwargs: MagicMock(get_token_value_for=MagicMock(return_value="token")))
-    monkeypatch.setattr(module, "get_product_info_robust", lambda *_args, **_kwargs: {"result": [{"is_set": True}]})
+    nk = MagicMock()
+    nk.return_value.feedProduct.return_value = published(source["Gtin"], True)
+    monkeypatch.setattr(module, "NK", nk)
     monkeypatch.setattr(module, "_publish_json_result", lambda _storage, path, _target: saved.update(json.loads(open(path, encoding="utf-8").read())))
 
     assert module.process_incoming_task("s3://bucket/tasks/task1.json")
@@ -116,7 +124,7 @@ def test_process_incoming_task_inn_fallback(mock_get_part_token, mock_token_proc
     # 2. product_info returns valid data (including INN)
     mock_nk_inst.product_info.return_value = {
         "gtin": "04680328040887",
-        "name": "Fallback Product",
+        "name": "Fallback Product", "goodStatus": "published", "goodSignedFlag": True,
         "inn": "7733154124",
         "isSet": False,
         "tnVedCode10": "3305900009"
@@ -124,13 +132,12 @@ def test_process_incoming_task_inn_fallback(mock_get_part_token, mock_token_proc
 
     mock_token_proc.return_value.get_token_value_for.return_value = "fake_token"
 
-    # We need to handle the fact that NK(token=...) is called twice now
-    # 1st for INN detection, 2nd for feedProduct replacement
+    mock_nk_inst.feedProduct.return_value = published("04680328040887")
 
     result = process_incoming_task("s3://bucket/tasks/task1.json")
 
     assert result is not None
-    # Called at least twice: once for INN discovery, once for is_set check (via get_product_info_robust)
+    # INN discovery only. The feed provided the full card.
     assert mock_nk_inst.product_info.call_count >= 1
 
     mock_storage.upload.assert_called()
@@ -164,9 +171,7 @@ def test_process_incoming_task_skips_unit_not_in_allowed_gtins(mock_token_proc, 
     mock_token_proc.return_value.get_token_value_for.return_value = "fake_token"
 
     mock_nk_inst = mock_nk.return_value
-    mock_nk_inst.feedProduct.return_value = {
-        "result": [{"is_set": False}]
-    }
+    mock_nk_inst.feedProduct.return_value = published("04660205470129")
 
     result = process_incoming_task("s3://bucket/tasks/task1.json")
 
@@ -204,7 +209,7 @@ def test_process_incoming_task_allows_unit_by_manufacturer_inn(mock_token_proc, 
 
     mock_get_inn.return_value = "9718180660"
     mock_token_proc.return_value.get_token_value_for.return_value = "fake_token"
-    mock_nk.return_value.feedProduct.return_value = {"result": [{"is_set": False}]}
+    mock_nk.return_value.feedProduct.return_value = published("04660205470129")
 
     result = process_incoming_task("s3://bucket/tasks/task1.json")
 
@@ -240,7 +245,7 @@ def test_process_incoming_task_logs_vbg_for_skipped_unit(mock_token_proc, mock_o
 
     mock_get_inn.return_value = "9718180660"
     mock_token_proc.return_value.get_token_value_for.return_value = "fake_token"
-    mock_nk.return_value.feedProduct.return_value = {"result": [{"is_set": False}]}
+    mock_nk.return_value.feedProduct.return_value = published("04660205470129")
 
     result = process_incoming_task("s3://bucket/tasks/task1.json")
 

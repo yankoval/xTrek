@@ -52,6 +52,7 @@ class NK:
         self.token_refresher = token_refresher
         # Per-client evidence for a paired catalog lookup. Neither None nor
         # an empty/invalid HTTP body alone is proof that a card is missing.
+        self.feed_status = None
         self.feed_404_gtin = None
         self.empty_info_gtin = None
 
@@ -195,7 +196,7 @@ class NK:
 
         return result
 
-    def product_info(self, gtin: str, rd_info: bool = False) -> Optional[Dict[str, Any]]:
+    def product_info(self, gtin: str, rd_info: bool = False, *, strict: bool = False) -> Optional[Dict[str, Any]]:
         """
         Метод «/v4/true-api/product/info» возвращает расширенную информацию о товаре.
         """
@@ -230,6 +231,11 @@ class NK:
                     logger.warning("GTIN %s: неоднозначный ответ product/info, отсутствие карточки не подтверждено", gtin)
                 return None
 
+            if strict and (not isinstance(results, list) or len(results) != 1
+                           or not isinstance(results[0], dict) or type(data.get('total')) is not int
+                           or data['total'] != 1 or data.get('errorCode') != ''
+                           or any(data.get(k) for k in ('code', 'message', 'errors', 'error'))):
+                return None
             return results[0]
         except Exception as e:
             logger.error(f"Error calling product/info: {e}")
@@ -369,12 +375,14 @@ class NK:
     # ---------------------------
     # Метод 1: Получить карточку с расширенной информацией по GTIN (v3/feed-product)
     # ---------------------------
-    def feedProduct(self, gtin: str):
-        self.feed_404_gtin = self.empty_info_gtin = None
+    def feedProduct(self, gtin: str, *, subaccount: bool = False):
+        self.feed_status = self.feed_404_gtin = self.empty_info_gtin = None
         url = f"{self.base_url}/v3/feed-product"
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         params = {"gtin": gtin, "format": "json"}
 
+        if subaccount:
+            params["subaccount"] = "true"
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         elif self.apikey:
@@ -382,6 +390,7 @@ class NK:
 
         logger.info(f"GET {url} (GTIN: {gtin})")
         response = self._request("GET", url, headers=headers, params=params, timeout=30)
+        self.feed_status = response.status_code
         logger.info(f"Status: {response.status_code}")
 
         if response.status_code != 200:
