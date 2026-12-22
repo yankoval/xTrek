@@ -65,7 +65,11 @@ def test_source_to_json_to_max_unlimited_with_one_durable_sscc(
     monkeypatch.setattr(flow, 'get_inn_by_gtin', lambda *_args, **_kwargs: 'test-inn')
     monkeypatch.setattr(flow, 'OrganizationManager', MagicMock())
     monkeypatch.setattr(flow, 'TokenProcessor', MagicMock())
-    monkeypatch.setattr(flow, 'NK', MagicMock())
+    nk = MagicMock()
+    nk.return_value.feedProduct.return_value = {'result': [
+        dict(is_set=False, good_status='published', good_signed=True,
+             identified_by=[dict(type='gtin', value=source['Gtin'])])]}
+    monkeypatch.setattr(flow, 'NK', nk)
     monkeypatch.setattr(flow, 'get_product_info_robust', lambda *_: {'result': [{'is_set': False}]})
     monkeypatch.setattr(runtime, '_load_source', lambda *_: source)
     forbidden = MagicMock(side_effect=AssertionError('Forbidden business/printing boundary'))

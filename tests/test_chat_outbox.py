@@ -372,12 +372,13 @@ def test_catalog_ambiguity_and_diagnostic_flags_do_not_create_rejections(monkeyp
     monkeypatch.setattr(creation, 'NK', MagicMock())
     monkeypatch.setattr(creation, 'get_inn_by_gtin', lambda *a, **kw: '1234567890')
     result = MagicMock()
-    monkeypatch.setattr(creation, 'get_product_info_robust', result)
+    creation.NK.return_value.feedProduct = result
     for result.return_value in [None, {}, {'result': []}, {'result': [{'name': 'unknown'}]}]:
         with pytest.raises((ValueError, RuntimeError)) as exc:
             creation.incoming_product(source, {})
         assert not isinstance(exc.value, chat_intake.InputRejected)
-    result.return_value = {'result': [{'is_set': False, 'good_status': False,
+    result.return_value = {'result': [{'is_set': False, 'good_status': 'published', 'good_signed': True,
+                                      'identified_by': [{'type': 'gtin', 'value': '1'}],
                                       'good_turn_flag': False, 'good_mark_flag': False}]}
     with pytest.raises(chat_intake.InputRejected, match='input_unit'):
         creation.incoming_product(source, {})
@@ -584,7 +585,7 @@ def catalog(monkeypatch):
         feed.json.return_value = {'result': []}
         info = MagicMock(status_code=info_status)
         info.json.return_value = body
-        client._request = MagicMock(side_effect=[feed, info])
+        client._request = MagicMock(side_effect=[feed, feed, info])
         return creation.incoming_product(dict(RAW, Gtin=GTIN), {})
     return lookup
 
@@ -624,7 +625,8 @@ def test_access_denied_after_two_misses_does_not_stop_order(case, legacy, catalo
 
 
 def test_catalog_fallback_card_is_accepted(catalog):
-    assert catalog(body={'results': [{'isSet': True, 'gtin': GTIN}]})[0] == 'SET'
+    assert catalog(body={'total': 1, 'errorCode': '', 'results': [
+        dict(isSet=True, gtin=GTIN, goodStatus='published', goodSignedFlag=True)]})[0] == 'SET'
 
 
 def catalog_event(case, old, operator='Alice'):
@@ -781,3 +783,156 @@ def test_invalid_gtin_cannot_release_an_active_or_committed_order(case, phase):
     assert storage.read_lock_object(first.path) == before
     with pytest.raises(OperationConflict):
         OperationState(*args, 'replacement').acquire(corrected_input=True)
+
+
+def _response(status, body=None):
+    response = MagicMock(status_code=status, content=b'' if body is None else json.dumps(body).encode())
+    response.json.return_value = body
+    return response
+
+
+def _card(**kwargs):
+    return dict(dict(identified_by=[dict(type='gtin', value=GTIN[1:])],
+                     producer_inn='1234567890', good_status='published', good_signed=True,
+                     good_mark_flag=True, good_turn_flag=True, is_set=False), **kwargs)
+
+
+@pytest.fixture
+def admission(case, router, monkeypatch):
+    """Use the real Celery router, preflight and HTTP parsing, never a live service."""
+    from xtrek import create_emission_task_sample as flow
+    from xtrek.nkapi import NK
+    cfg, storage, _, original = case
+    tasks, task, _ = router
+    tasks.config.update(cfg, unit_enabled_inns=['1234567890'])
+    client = NK(token='offline')
+    client._request = MagicMock()
+    token = MagicMock(return_value='offline')
+    monkeypatch.setattr(flow, 'OrganizationManager', MagicMock())
+    monkeypatch.setattr(flow, 'TokenProcessor', lambda **kw: MagicMock(get_token_value_for=token))
+    monkeypatch.setattr(flow, 'NK', lambda **kw: client)
+    monkeypatch.setattr(flow, 'get_inn_by_gtin', lambda *a, **kw: '1234567890')
+    from xtrek import operation_state, storage as store
+    for module in (tasks, flow, chat_outbox, operation_state, store):
+        monkeypatch.setattr(module, 'get_storage', lambda *a: storage)
+    monkeypatch.setattr(task, 'retry', MagicMock(side_effect=Retry()))
+    for name in ('process_incoming_task', 'create_equipment_aggregation_task', 'create_emission_task'):
+        monkeypatch.setattr(tasks, name, MagicMock(side_effect=AssertionError(name)))
+    storage.reset_source(dict(RAW, Gtin=GTIN, Quantity=''))
+    entry = input_envelope(original['bucket'], KEY, storage.obj, '', original['bucket'])
+    data = dict(original, input_event=dict(entry, read_version='version'))
+    yield tasks, task, client, token, data, entry['id']
+    tasks.process_incoming_task.assert_not_called()
+    tasks.create_equipment_aggregation_task.assert_not_called()
+    tasks.create_emission_task.assert_not_called()
+
+
+@pytest.mark.parametrize('linked', [False, True])
+@pytest.mark.parametrize('status,signed,reason', [
+    ('draft', False, 'card_unpublished_unsigned'),
+    ('draft', True, 'card_unpublished'),
+    ('published', False, 'card_unsigned'),
+])
+def test_card_refusal_is_immediate_and_delivered_once(case, admission, monkeypatch, linked, status, signed, reason):
+    from xtrek import create_emission_task_sample as flow
+    cfg, storage, _, _ = case
+    tasks, task, client, token, data, tid = admission
+    owner = '9876543210' if linked else '1234567890'
+    if linked:
+        monkeypatch.setattr(flow, 'get_inn_by_gtin', lambda *a, **kw: None)
+    card = _card(good_status=status, good_signed=signed, producer_inn=owner, is_set=linked)
+    client._request.side_effect = ([_response(403)] if linked else []) + [_response(200, {'result': [card]})]
+    for _ in range(2):
+        result = task.apply(args=[data], task_id=tid)
+        if result.state == 'RETRY':
+            raise task.retry.call_args.kwargs['exc']
+        assert isinstance(result.result, TerminalRecorded)
+    token.assert_called_once_with('1234567890', purpose='true_api')
+    calls = client._request.call_args_list
+    assert len(calls) == 1 + linked
+    assert calls[0].kwargs['params'] == dict(gtin=GTIN, format='json')
+    if linked:
+        assert calls[1].kwargs['params'] == dict(gtin=GTIN, format='json', subaccount='true')
+    task.retry.assert_not_called()
+    eid = chat_outbox.input_identity(tid)
+    assert storage.tags[data['bucket'], KEY] == dict(keep='value', status='error', error=reason,
+                                                    outbox='created:' + eid)
+    key = 'outbox/' + eid + '.json'
+    assert [p for p in storage.objects if '/outbox/' in p] == ['s3://input-bucket/' + key]
+    assert not any('/normalize-task/' in p for p in storage.objects)
+    assert json.loads(storage.objects[delivery.guard_path(cfg, eid)][0])['phase'] == 'blocked'
+    doc = delivery.verify(storage.objects['s3://input-bucket/' + key][0], eid)
+    assert doc['category'] == 'input_' + reason and doc['chat_id'] == CHAT
+    assert GTIN in doc['text'] and 'новый UUID' in doc['text'] and 'not-for-chat' not in doc['text']
+    assert ('не подписана' in doc['text']) == (not signed)
+    assert ('не опубликована' in doc['text']) == (status != 'published')
+    transport = MagicMock()
+    transport.find.side_effect = [None, MID]
+    for _ in range(2):
+        assert delivery.send_one(cfg, key, storage=storage, transport_factory=lambda r: transport) == 'CONFIRMED'
+    transport.post.assert_called_once()
+
+
+@pytest.mark.parametrize('failure', [
+    [_response(503)], [_response(401)], [_response(429)], [TimeoutError()],
+    [_response(403), _response(403)], [_response(403), _response(404)],
+    [_response(404), _response(503)], [_response(403), _response(200, {'result': []})],
+    [_response(200, {'result': [dict(is_set=True)]})],
+    [_response(200, {'result': [_card(good_status='draft', good_signed=0)]})],
+    [_response(200, {'result': [_card(good_signed='false')]})],
+    [_response(200, {'result': [_card(good_status=None, good_signed=False)]})],
+    [_response(200, {'result': [_card(good_status='unknown')]})],
+    [_response(200, {'result': [_card(good_signed=False, identified_by=[dict(type='gtin', value='1')])]})],
+    [_response(200, {'result': [_card(good_signed=False), _card()]})],
+    [_response(200, {'result': [_card(good_signed=False)], 'code': 403})],
+    [_response(404), _response(404), _response(200, dict(total=1, errorCode='', results=[
+        dict(gtin=GTIN, isSet=True, goodStatus='draft')]))],
+])
+def test_unconfirmed_admission_retries_even_after_old_misses(case, admission, failure):
+    _, task, client, _, data, tid = admission
+    client._request.side_effect = failure
+    result = task.apply(args=[dict(data, catalog_misses=2)], task_id=tid, retries=250)
+    assert result.state == 'RETRY'
+    assert client._request.call_count == len(failure)
+    assert all('/route-logic_create_order/' in p for p in case[1].objects)
+    assert case[1].tags[data['bucket'], KEY] == {'keep': 'value'}
+
+
+@pytest.mark.parametrize('first', [403, 404])
+def test_published_signed_delegated_set_works_without_local_prefix(monkeypatch, first):
+    from xtrek import create_emission_task_sample as flow
+    from xtrek.nkapi import NK
+    client = NK(token='offline')
+    client._request = MagicMock(side_effect=[_response(first), _response(200, {'result': [
+        _card(is_set=True, producer_inn='9876543210', good_mark_flag=False, good_turn_flag=False)]})])
+    monkeypatch.setattr(flow, 'get_inn_by_gtin', lambda *a, **kw: None)
+    monkeypatch.setattr(flow, 'NK', lambda **kwargs: client)
+    monkeypatch.setattr(flow, 'TokenProcessor', MagicMock())
+    monkeypatch.setattr(flow, 'OrganizationManager', MagicMock())
+    assert flow.incoming_product(dict(RAW, Gtin=GTIN), {})[0] == 'SET'
+    assert client._request.call_args.kwargs['params']['subaccount'] == 'true'
+
+
+@pytest.mark.parametrize('status,signed,category', [
+    ('published', False, 'input_card_unsigned'),
+    ('draft', True, 'input_card_unpublished'),
+    ('draft', False, 'input_card_unpublished_unsigned'),
+])
+def test_fallback_cannot_bypass_admission(catalog, status, signed, category):
+    result = dict(gtin=GTIN, goodStatus=status, goodSignedFlag=signed, isSet=True)
+    with pytest.raises(chat_intake.InputRejected, match=category):
+        catalog(body=dict(total=1, errorCode='', results=[result]))
+
+
+def test_direct_and_allowlisted_unit_require_a_published_card(monkeypatch):
+    from xtrek import create_emission_task_sample as flow
+    from xtrek.nkapi import NK
+    client = NK(token='offline')
+    client._request = MagicMock(return_value=_response(200, {'result': [_card(good_status='draft')]}))
+    monkeypatch.setattr(flow, 'get_inn_by_gtin', lambda *a, **kw: '1234567890')
+    monkeypatch.setattr(flow, 'NK', lambda **kwargs: client)
+    monkeypatch.setattr(flow, 'TokenProcessor', MagicMock())
+    monkeypatch.setattr(flow, 'OrganizationManager', MagicMock())
+    for direct in (True, False):
+        with pytest.raises(chat_intake.InputRejected, match='input_card_unpublished'):
+            flow.incoming_product(dict(RAW, Gtin=GTIN, directMode=direct), {'allowed_gtins': [GTIN]})

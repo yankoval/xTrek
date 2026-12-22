@@ -6,7 +6,15 @@ import re
 from .direct_mode import classify_input, validate_direct_task, uuid_key
 
 MESSAGE_KEY = re.compile(r'outbox/([0-9a-f]{64})\.json')
+CARD_REASONS = {
+    'input_card_unpublished_unsigned': 'Карточка товара в Национальном каталоге не опубликована и не подписана.',
+    'input_card_unpublished': 'Карточка товара в Национальном каталоге не опубликована.',
+    'input_card_unsigned': 'Карточка товара в Национальном каталоге не подписана.',
+}
 REASONS = {
+    **{key: text + ' Передайте GTIN ответственному за карточку. После подписания и публикации '
+                   'сверьте предыдущую выгрузку. Для исправленного задания нужен новый UUID.'
+       for key, text in CARD_REASONS.items()},
     'input_format': 'Не удалось прочитать JSON. Проверьте формат файла и повторите выгрузку из 1С.',
     'input_schema': 'Проверьте структуру задания. Нужны строка Gtin и объект PasportData.',
     'input_gtin': 'Некорректный GTIN. Проверьте поле Gtin в 1С. Допустимо от 1 до 14 цифр.',

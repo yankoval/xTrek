@@ -217,6 +217,7 @@ class Stop:
         doc = dict(schema=SCHEMA, id=self.event_id, kind='document_rejected', category=category,
                    created_at=datetime.fromtimestamp(created, timezone.utc).isoformat())
         if self.input:
+            catalog_stop = category == 'input_gtin_not_found' or category in chat_intake.CARD_REASONS
             ctx = stop['context'] or {'restricted': True}
             route = worker_route(self.settings)
             if ctx.get('restricted'):
@@ -225,10 +226,10 @@ class Stop:
             else:
                 if not max_routing.routing_cutoff():
                     raise RuntimeError('Shared routing disabled')
-                # Even a pre-routing upload may now be stopped for a missing
-                # card. Freeze the routing revision at this stop, not at retry.
+                # Even a pre-routing upload may now be stopped for a catalog
+                # rejection. Freeze the routing revision at this stop, not at retry.
                 routing_time = self.input['LastModified']
-                if (category == 'input_gtin_not_found'
+                if (catalog_stop
                         and chat_intake.instant(routing_time) < chat_intake.instant(max_routing.routing_cutoff())):
                     routing_time = doc['created_at']
                 route['chat_id'] = max_routing.route_chat(
@@ -238,13 +239,12 @@ class Stop:
             name = display_value(self.relative.rsplit('/', 1)[-1].removesuffix('.json'), 180)
             doc.update(document_type='production_task', document_id=name,
                        source_event_id=self.input['id'], source_time=self.input['LastModified'])
-            missing_card = category == 'input_gtin_not_found'
-            lines = ['🔴 Обработка задания остановлена.' if missing_card else 'Производственное задание не принято.']
+            lines = ['🔴 Обработка задания остановлена.' if catalog_stop else 'Производственное задание не принято.']
             if not chat_intake.input_enabled(self.input['LastModified']):
                 lines.append('Отказ по старой загрузке. Если задание уже исправлено, повторять выгрузку не нужно.')
             if not ctx.get('restricted'):
                 doc.update(article=ctx['article'], batch=ctx['batch'], gtin=ctx['gtin'])
-                if missing_card:
+                if catalog_stop:
                     lines.extend([f"Арт. {ctx['article']}", f"Партия {ctx['batch']}", f"GTIN {ctx['gtin']}"])
                 else:
                     lines.append(f"Артикул {ctx['article']} • Партия {ctx['batch']} • GTIN {ctx['gtin']}")
