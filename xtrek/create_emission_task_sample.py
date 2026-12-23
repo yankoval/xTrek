@@ -2335,6 +2335,37 @@ def _validate_pallet_assignments(
     return assigned[0][2:] if assigned else None
 
 
+def _aggregation_inn(task_uuid, config, participant=None, *, product_set=False):
+    """Участника SET определяет заказ. Владелец карточки НК может быть другим."""
+    order = _read_production_order(task_uuid, config)
+    if order is not None and not isinstance(order, dict):
+        raise ReconciliationRequired(f"{task_uuid}: неверный формат производственного задания")
+    if not product_set and (order or {}).get("GtinType") != "SET":
+        # Для UNIT сохраняем прежний выбор ИНН.
+        return participant
+
+    if order is None:
+        if config.get("production_orders_path"):
+            raise ReconciliationRequired(f"{task_uuid}: отсутствует производственное задание SET")
+        # Автономный запуск без хранилища заказов с явным --inn.
+        order = {"Manufacturer_inn": participant}
+    if order.get("GtinType") not in (None, "SET"):
+        raise ReconciliationRequired(f"{task_uuid}: для агрегации наборов требуется заказ SET")
+    passport = order.get("PasportData") or {}
+    if not isinstance(passport, dict):
+        raise ReconciliationRequired(f"{task_uuid}: неверный формат PasportData")
+    top_level = order.get("Manufacturer_inn")
+    try:
+        inn = _validate_participant_inn(passport.get("Manufacturer_inn") or top_level)
+    except ValueError as exc:
+        raise ReconciliationRequired(f"{task_uuid}: проверьте Manufacturer_inn. {exc}") from exc
+    if top_level and str(top_level).strip() != inn:
+        raise ReconciliationRequired(f"{task_uuid}: противоречивые значения Manufacturer_inn")
+    if participant is not None and participant != inn:
+        raise ReconciliationRequired(f"{task_uuid}: ИНН участника не совпадает с Manufacturer_inn")
+    return inn
+
+
 def create_aggregation_report(task_uuid: str, inn_override: str = None):
     """
     Создает отчет об агрегации для ЛК на основе отчета оборудования.
@@ -2384,8 +2415,8 @@ def create_aggregation_report(task_uuid: str, inn_override: str = None):
             )
             return None
 
-        # 3. Определяем ИНН по GTIN задания или используем переопределение
-        inn = inn_override
+        # 3. Наборы и их транспортную упаковку подписывает один участник.
+        inn = _aggregation_inn(task_uuid, config, inn_override)
         if not inn:
             base_path = os.path.dirname(os.path.abspath(__file__))
             inn = get_inn_by_gtin(task_obj.gtin, db_path=os.path.join(base_path, 'gs1prefix_inn_db.json'))
@@ -2482,6 +2513,8 @@ def sign_and_send_aggregation(task_uuid: str, group: str, signing_dir: str, time
 
         if not inn:
             raise RuntimeError(f"[!] Не найден participantId в отчете {task_uuid}")
+
+        _aggregation_inn(task_uuid, config, inn)
 
         # 2. Проверяем токен ДО цикла подписи, чтобы не ждать зря
         base_path = os.path.dirname(os.path.abspath(__file__))
@@ -3192,47 +3225,7 @@ def create_aggregation_set_report(task_uuid: str, group: str, inn_override: str 
         filtered_report_data['readyBox'] = boxes_objs
         report_obj = EquipmentAggTaskReport(**filtered_report_data)
 
-        # 2. Определяем ИНН. Берем GTIN из первого кода набора (boxNumber)
-        inn = inn_override
-        if not inn:
-            first_box = report_obj.readyBox[0]
-            box_number = first_box.boxNumber
-            # Очищаем код набора от криптохвоста
-            clean_box_number = box_number.split('')[0]
-            # Извлекаем GTIN (позиции 3-16 для формата 01...)
-            if clean_box_number.startswith('01'):
-                gtin = clean_box_number[2:16]
-
-                # Ищем ИНН через NK.feedProduct
-                # Нам нужен токен для NK. Попробуем найти любой доступный токен True API.
-                base_path = os.path.dirname(os.path.abspath(__file__))
-                org_manager = OrganizationManager(os.path.join(base_path, 'my_orgs'))
-                token_processor = TokenProcessor(org_manager=org_manager)
-
-                # Перебираем организации, пока не найдем токен
-                token = None
-                for org in org_manager.list():
-                    token = token_processor.get_token_value_for(org.inn, purpose='true_api')
-                    if token: break
-
-                if token:
-                    nk = NK(token=token, token_refresher=lambda: token_processor.refresh_token_for(org.inn, 'true_api'))
-                    feed = get_product_info_robust(nk, gtin)
-                    if feed:
-                        # В feedProduct обычно ИНН владельца лежит в owner_inn или в result[0].owner_inn
-                        f_res = feed.get('result', {})
-                        if isinstance(f_res, list) and len(f_res) > 0:
-                            f_res = f_res[0]
-                        inn = feed.get('owner_inn') or f_res.get('owner_inn') or feed.get('inn') or f_res.get('inn')
-
-                if not inn:
-                    # Резервный вариант через gs1_processor
-                    inn = get_inn_by_gtin(gtin, db_path=os.path.join(base_path, 'gs1prefix_inn_db.json'))
-
-        if not inn:
-            logger.error("[!] Не удалось определить ИНН и не задан --inn")
-            return None
-
+        inn = _aggregation_inn(task_uuid, config, inn_override, product_set=True)
         logger.info(f"[*] Используется ИНН участника: {inn}")
 
         # Метаданные сохраняются только в задании xTrek.
@@ -3311,12 +3304,13 @@ def sign_and_send_aggregation_set(task_uuid: str, group: str, signing_dir: str, 
         inn = report_data.get('participantId')
 
         if not inn:
-            raise RuntimeError(f"[!] Не найден participantId в отчете {task_uuid}")
+            raise ReconciliationRequired(f"{task_uuid}: отсутствует participantId в задании SET")
 
         # Не перезаписываем старые aggSetTasks: их содержимое входит в хеш операции.
         if (report_data.get('productionOrderId', task_uuid) != task_uuid
                 or report_data.get('productGroup', group) != group):
             raise ReconciliationRequired("Set aggregation task identity mismatch")
+        _aggregation_inn(task_uuid, config, inn, product_set=True)
         try:
             document = build_product_set_report(report_data.get('aggregationUnits'), inn)
         except AggregationBuildError as exc:
@@ -5128,8 +5122,7 @@ def _read_emission_codes_for_production_order(production_order_id: str):
     return _validate_cis_information_change_codes(codes)
 
 
-def _get_participant_inn_from_production_order(production_order_id: str):
-    config = load_config("suz_worker_config")
+def _read_production_order(production_order_id: str, config):
     s3_config = config.get("s3_config")
     production_orders_path = config.get("production_orders_path")
     if not production_orders_path:
@@ -5142,7 +5135,13 @@ def _get_participant_inn_from_production_order(production_order_id: str):
     storage = get_storage(production_orders_path, s3_config)
     if not storage.exists(order_path):
         return None
-    order_data = json.loads(storage.read_text(order_path))
+    return json.loads(storage.read_text(order_path))
+
+
+def _get_participant_inn_from_production_order(production_order_id: str):
+    order_data = _read_production_order(production_order_id, load_config("suz_worker_config"))
+    if order_data is None:
+        return None
     return (
         order_data.get("Manufacturer_inn")
         or order_data.get("PasportData", {}).get("Manufacturer_inn")
