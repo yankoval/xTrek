@@ -275,3 +275,68 @@ def test_invalid_product_set_stops_before_publishing(tmp_path, monkeypatch):
         with pytest.raises(ReconciliationRequired, match='non-empty sntins'):
             create_aggregation_set_report('set-01', 'chemistry', '9718180660')
     assert not (target / 'set-01.json').exists()
+
+
+@pytest.fixture
+def set_order(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = {name: str(tmp_path / name) for name in (
+        'production_orders_path', 'equipment_set_reports', 'agg_set_tasks',
+        'equipment-tasks', 'equipment-reports', 'agg-tasks',
+    )}
+    for folder in config.values():
+        Path(folder).mkdir()
+    monkeypatch.setattr('xtrek.create_emission_task_sample.load_config', lambda _: config)
+    task = 'T-1760-274c'
+    gtin = '04620016243336'
+    set_code = '01' + gtin + '21SET01'
+    (tmp_path / 'equipment_set_reports' / (task + '.json')).write_text(json.dumps({
+        'id': task, 'readyBox': [{'boxNumber': set_code, 'productNumbersFull': [
+            '010468003824078221UNIT01', '010468003824078221UNIT02',
+        ]}],
+    }))
+    return task, tmp_path / 'production_orders_path' / (task + '.json')
+
+
+@pytest.mark.parametrize('fields, expected', [
+    ({'PasportData': {'Manufacturer_inn': '7733154124'}}, '7733154124'),
+    ({'Manufacturer_inn': ' 123456789012 '}, '123456789012'),
+])
+def test_set_and_transport_use_order_participant(set_order, tmp_path, fields, expected):
+    task, order = set_order
+    order.write_text(json.dumps({'GtinType': 'SET', **fields}))
+    (tmp_path / 'equipment-tasks' / order.name).write_text(json.dumps({
+        'id': task, 'gtin': '04620016243336', 'palletNumbers': ['046070517921585754'],
+    }))
+    (tmp_path / 'equipment-reports' / order.name).write_text(json.dumps({
+        'id': task, 'readyBox': [{'boxNumber': '046070517911326848',
+                                  'productNumbersFull': ['010462001624333621SET01']}],
+    }))
+    with patch('xtrek.create_emission_task_sample.TokenProcessor') as tokens, \
+         patch('xtrek.create_emission_task_sample.get_product_info_robust',
+               return_value={'owner_inn': '5036141501'}) as catalog, \
+         patch('xtrek.create_emission_task_sample.get_inn_by_gtin', return_value='5036141501') as gs1:
+        assert create_aggregation_set_report(task, 'chemistry') == task
+        assert create_aggregation_report(task) == task
+        tokens.assert_not_called()
+        catalog.assert_not_called()
+        gs1.assert_not_called()
+    for folder in ('agg_set_tasks', 'agg-tasks'):
+        assert json.loads((tmp_path / folder / order.name).read_text())['participantId'] == expected
+
+
+@pytest.mark.parametrize('fields, override', [
+    (None, None),
+    ({}, None),
+    ({'Manufacturer_inn': '123'}, None),
+    ({'GtinType': 'UNIT', 'Manufacturer_inn': '7733154124'}, None),
+    ({'Manufacturer_inn': '7733154124', 'PasportData': {'Manufacturer_inn': '5036141501'}}, None),
+    ({'PasportData': {'Manufacturer_inn': '7733154124'}}, '5036141501'),
+])
+def test_set_requires_unambiguous_participant_before_publication(set_order, tmp_path, fields, override):
+    task, order = set_order
+    if fields is not None:
+        order.write_text(json.dumps({'GtinType': 'SET', **fields}))
+    with pytest.raises(ReconciliationRequired):
+        create_aggregation_set_report(task, 'chemistry', override)
+    assert not (tmp_path / 'agg_set_tasks' / order.name).exists()

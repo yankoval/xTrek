@@ -387,6 +387,8 @@ def test_receipt_prevents_second_local_signature_and_send(signing_workflow):
     {'aggregationUnits': [_SET_ROWS[0], dict(_SET_ROWS[1], sntins=_SET_ROWS[0]['sntins'])]},
     {'aggregationUnits': [_SET_ROWS[0], dict(_SET_ROWS[1], unitSerialNumber='010460000000000021LONGER')]},
     {'productionOrderId': 'OTHER'},
+    {'participantId': '5036141501'},
+    {'participantId': ''},
     {'productGroup': 'other'},
 ])
 def test_invalid_set_never_reaches_signing_or_post(signing_workflow, override):
@@ -395,6 +397,24 @@ def test_invalid_set_never_reaches_signing_or_post(signing_workflow, override):
     task.write_text(json.dumps({**ctx['payload'], **override}))
     with pytest.raises(workflow.ReconciliationRequired):
         ctx['execute']()
+    assert not ctx['signed_bytes']
+    assert not ctx['api'].mock_calls
+    assert not ctx['receipt'].exists()
+
+
+@pytest.mark.parametrize('signing_workflow', [
+    case for case in _DOCUMENT_CASES if case[0] in ('aggregation_set', 'aggregation')
+], indirect=True)
+def test_changed_set_participant_blocks_saved_task_before_token_lookup(signing_workflow):
+    ctx = signing_workflow
+    order = Path(ctx['config']['production_orders_path']) / 'TASK-1.json'
+    order.write_text(json.dumps({'GtinType': 'SET', 'PasportData': {'Manufacturer_inn': '7733154124'}}))
+    folder = 'agg_set_tasks' if ctx['operation'] == 'aggregation_set' else 'agg-tasks'
+    task = Path(ctx['config'][folder]) / order.name
+    with pytest.raises(workflow.ReconciliationRequired, match='Manufacturer_inn'):
+        ctx['execute']()
+    assert task.read_bytes() == ctx['source_bytes']
+    ctx['tokens'].get_token_value_for.assert_not_called()
     assert not ctx['signed_bytes']
     assert not ctx['api'].mock_calls
     assert not ctx['receipt'].exists()
