@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 import json
 from threading import RLock
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError
 from celery.exceptions import Retry
@@ -936,3 +936,218 @@ def test_direct_and_allowlisted_unit_require_a_published_card(monkeypatch):
     for direct in (True, False):
         with pytest.raises(chat_intake.InputRejected, match='input_card_unpublished'):
             flow.incoming_product(dict(RAW, Gtin=GTIN, directMode=direct), {'allowed_gtins': [GTIN]})
+
+
+@pytest.fixture
+def receipt_events(case, router, monkeypatch):
+    """One SET receipt and two virtual component receipts for the same report."""
+    cfg, storage, _, _ = case
+    tasks, task, _ = router
+    tasks.config.update(cfg)
+    monkeypatch.setattr(tasks, 'INTERNAL_BUCKET', cfg['internal_bucket'])
+    monkeypatch.setattr(chat_outbox, 'get_storage', lambda *a: storage)
+    monkeypatch.setattr(storage, 'head_object', lambda **kw: {'LastModified': NOW}, raising=False)
+    monkeypatch.setattr(delivery, 'reserve_chat_slot', lambda *a: None)
+    parent = 'T-1762-12.2026-03-04-00000000-0000-4000-8000-000000002df4'
+    docs = {'productionOrders/' + parent + '.json': RAW}
+    keys = ['utilisationReceipts/' + parent + '.json']
+    docs[keys[0]] = {'productionOrderId': parent}
+    for gtin in ('00000000000001', '00000000000002'):
+        order = f'V-{parent}-{gtin}'
+        keys.append(f'introduceReceipts/{gtin}.json')
+        docs[keys[-1]] = {'productionOrderId': order}
+        docs[f'productionOrders/{order}.json'] = {'Gtin': gtin}
+    resolve = chat_outbox.resolve_order
+    def read(config, path):
+        return docs[path.removeprefix('s3://internal-bucket/')]
+    monkeypatch.setattr(chat_outbox, 'resolve_order',
+                        lambda *args, **kw: resolve(*args, read_json=read, **kw))
+    events = [dict(bucket=cfg['internal_bucket'], key=k) for k in keys]
+    for key in keys:
+        storage.tags[cfg['internal_bucket'], key] = {'keep': 'value'}
+    return events
+
+
+@pytest.fixture
+def receipts(receipt_events, router, monkeypatch):
+    tasks, task, _ = router
+    parent = receipt_events[0]['key'].split('/')[1].removesuffix('.json')
+    business = MagicMock(side_effect=tasks.ReconciliationRequired(
+        f'{parent}: ИНН участника не совпадает с Manufacturer_inn'))
+    monkeypatch.setattr(tasks, 'logic_update_introduce', business)
+    monkeypatch.setattr(tasks, 'logic_utilisationReceipt', business)
+    return task, business, receipt_events
+
+
+def recorded(case, receipts):
+    cfg, storage, _, _ = case
+    task, business, events = receipts
+    messages = []
+    for event in events:
+        assert isinstance(task.apply(args=[event]).result, TerminalRecorded)
+        stop = chat_outbox.document(cfg, event, event['key'])
+        assert stop.load()[0]['phase'] == 'blocked'
+        assert storage.tags[event['bucket'], event['key']] == {
+            'keep': 'value', 'outbox': 'created:' + stop.event_id}
+        messages.append('outbox/' + stop.event_id + '.json')
+    assert len(set(messages)) == len(events)
+    return messages
+
+
+def test_concurrent_receipts_one_report_one_error(case, receipts):
+    from threading import Barrier
+    cfg, storage, _, _ = case
+    keys = recorded(case, receipts)
+    barrier = Barrier(len(keys))
+    transport = MagicMock()
+    transport.find.side_effect = lambda row: MID if transport.post.called else None
+    def send(key):
+        barrier.wait(timeout=5)
+        return delivery.send_one(cfg, key, storage=storage, transport_factory=lambda _: transport)
+    with ThreadPoolExecutor(len(keys)) as pool:
+        results = list(pool.map(send, keys))
+    assert sorted(results) == ['CONFIRMED', 'DUPLICATE', 'DUPLICATE']
+    owner = keys[results.index('CONFIRMED')].split('/')[1][:-5]
+    for key, result in zip(keys, results):
+        tags = storage.tags[cfg['input_bucket'], key]
+        if result == 'CONFIRMED':
+            assert tags['max_mid'] == MID
+        else:
+            assert tags == {'max_status': 'duplicate', 'max_original': owner, 'max_chat': CHAT}
+        assert delivery.send_one(cfg, key, storage=storage) == result
+    assert recorded(case, receipts) == keys
+    assert receipts[1].call_count == 3
+    transport.post.assert_called_once()
+
+
+def test_uncertain_report_post_does_not_allow_component_fallback(case, receipts):
+    cfg, storage, _, _ = case
+    first, second, third = recorded(case, receipts)
+    transport = MagicMock()
+    transport.find.return_value = None
+    transport.post.side_effect = TimeoutError()
+    def send(key):
+        return delivery.send_one(cfg, key, storage=storage, transport_factory=lambda _: transport)
+    with pytest.raises(MaxRetryLater):
+        send(first)
+    assert send(second) == 'DUPLICATE'
+    # A POST_STARTED retry must only read the message, tags and source guard.
+    with patch.object(storage, 'write_lock_object', side_effect=AssertionError()), \
+            patch.object(storage, 'read_lock_object', wraps=storage.read_lock_object) as read:
+        with pytest.raises(MaxRetryLater):
+            send(first)
+        assert read.call_count == 2
+    transport.find.return_value = MID
+    assert send(first) == 'CONFIRMED'
+    del storage.objects[delivery.path_for(cfg, first)]
+    assert send(third) == 'DUPLICATE'
+    transport.post.assert_called_once()
+
+
+def test_report_cause_survives_persistence_retry(case, receipts, router, monkeypatch):
+    cfg, storage, _, _ = case
+    task, business, events = receipts
+    retry = MagicMock(side_effect=Retry())
+    monkeypatch.setattr(task, 'retry', retry)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(storage, 'write_lock_object', MagicMock(side_effect=TimeoutError()))
+        assert task.apply(args=[events[0]]).state == 'RETRY'
+    intent = retry.call_args.kwargs['kwargs']
+    assert 'Manufacturer_inn' not in json.dumps(intent)
+    assert isinstance(task.apply(kwargs=intent).result, TerminalRecorded)
+    assert isinstance(task.apply(args=[events[1]]).result, TerminalRecorded)
+    business.side_effect = router[0].ReconciliationRequired('different cause')
+    keys = recorded(case, receipts)
+    assert business.call_count == 3
+    groups = [json.loads(storage.objects[delivery.path_for(cfg, key)][0])['report_error_id'] for key in keys]
+    assert groups[0] == groups[1] != groups[2]
+    transport = MagicMock()
+    transport.find.side_effect = [None, MID, None, 'mid.other']
+    results = [delivery.send_one(cfg, key, storage=storage, transport_factory=lambda _: transport)
+               for key in keys]
+    assert results == ['CONFIRMED', 'DUPLICATE', 'CONFIRMED']
+    assert transport.post.call_count == 2
+
+
+def test_report_notification_scope(case, receipts, monkeypatch):
+    cfg, storage, _, _ = case
+    event = receipts[2][0]
+    stop = chat_outbox.document(cfg, event, event['key'])
+    resolve = chat_outbox.resolve_order
+    order, operator, ctx = resolve({'source_key': event['key'], 'bucket': event['bucket']},
+                                   stop.settings, cfg, with_context=True)
+    def group(report=order, chat=CHAT, category='report_status_rejected', facts=None):
+        monkeypatch.setattr(chat_outbox, 'resolve_order',
+                            lambda *a, **kw: (report, operator, dict(ctx, report_id=report)))
+        monkeypatch.setattr(chat_outbox, '_delivery_route',
+                            lambda *a, **kw: dict(bot_user_id='42', chat_id=chat))
+        doc = stop._message(dict(category=category, created=NOW.timestamp(), facts=facts))
+        return doc.get('report_error_id')
+    other_chat = next(c for c in max_routing.APPROVED_CHATS if c != CHAT)
+    facts = dict(version=1, scan_case=None, source_sha256='a' * 64, products_total=1,
+                 products_checked=1, products_ok=False, issues=[dict(kind='wrongsetstatus', count=1, items=[])])
+    assert len({group(), group(report=order[:-1] + '5'), group(chat=other_chat),
+                group(category='report_access_denied'), group(facts=facts)}) == 5
+    assert group(report='standalone') is None
+
+
+def test_lost_report_reservation_response(case, receipts, monkeypatch):
+    cfg, storage, _, _ = case
+    first, second, _ = recorded(case, receipts)
+    transport = MagicMock()
+    transport.find.side_effect = [None, MID]
+    def send(key):
+        return delivery.send_one(cfg, key, storage=storage, transport_factory=lambda _: transport)
+    write = storage.write_lock_object
+    def lost(path, *args, **kwargs):
+        result = write(path, *args, **kwargs)
+        if '/max-report-error/' in path:
+            raise TimeoutError()
+        return result
+    with monkeypatch.context() as scoped:
+        scoped.setattr(storage, 'write_lock_object', lost)
+        with pytest.raises(TimeoutError):
+            send(first)
+    assert send(second) == 'DUPLICATE'
+    transport.find.assert_not_called()
+    assert send(first) == 'CONFIRMED'
+    transport.post.assert_called_once()
+
+
+def test_set_and_transport_aggregation_are_different_errors(case, receipts, router):
+    cfg, storage, _, _ = case
+    _, business, _ = receipts
+    tasks = router[0]
+    business.side_effect = [tasks.AggregationDocumentRejected(f'{op} rejected for same report: CHECKED_NOT_OK')
+                            for op in ('aggregation-set', 'aggregation', 'aggregation')]
+    keys = recorded(case, receipts)
+    groups = [json.loads(storage.objects[delivery.path_for(cfg, key)][0])['report_error_id'] for key in keys]
+    assert groups[0] != groups[1] == groups[2]
+
+
+@pytest.mark.parametrize('first, second, expected', [
+    ([{'code': 'A'}], [{'code': 'B'}], 'CONFIRMED'),
+    ([{'code': 'A'}, {'code': 'B'}], [{'code': 'B'}, {'code': 'A'}], 'DUPLICATE'),
+    ([], [], 'CONFIRMED'),
+], ids=['different-reasons', 'same-reasons-reordered', 'unknown-reasons'])
+def test_two_gtins_of_one_set(case, receipt_events, router, monkeypatch, first, second, expected):
+    cfg, storage, _, _ = case
+    tasks, task, _ = router
+    monkeypatch.setattr('xtrek.operation_state.get_storage', lambda *a: storage)
+    responses = [dict(status='CHECKED_NOT_OK', errors=first, id='doc-one'),
+                 [dict(status='CHECKED_NOT_OK', errors=second, id='doc-two')]]
+    lookup = MagicMock(side_effect=responses)
+    monkeypatch.setattr(tasks, 'update_introduce_status', lookup)
+    transport = MagicMock()
+    transport.find.side_effect = [None, MID, None, 'mid.other']
+    results = []
+    for event in receipt_events[1:]:
+        assert isinstance(task.apply(args=[event]).result, TerminalRecorded)
+        stop = chat_outbox.document(cfg, event, event['key'])
+        assert stop.load()[0]['category'] == 'introduction_rejected'
+        assert '"errors"' not in storage.objects[stop.message][0]
+        results.append(delivery.send_one(cfg, f'outbox/{stop.event_id}.json', storage=storage,
+                                         transport_factory=lambda _: transport))
+    assert results == ['CONFIRMED', expected]
+    assert transport.post.call_count == results.count('CONFIRMED')
+    assert lookup.call_count == 2

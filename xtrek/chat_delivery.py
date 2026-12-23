@@ -9,7 +9,7 @@ import time
 from . import max_routing
 from .chat_intake import MESSAGE_KEY, enabled, instant
 from .max_retry import MaxRetryLater
-from .terminal_feedback_max import MaxTerminalTransport, deliver
+from .terminal_feedback_max import MaxTerminalTransport, deliver_current
 from .terminal_feedback_messages import frozen_attachment, MAX_MESSAGE_LENGTH
 from .terminal_feedback_runtime import read_settings, worker_route
 
@@ -128,7 +128,7 @@ def reserve_chat_slot(storage, root, chat_id):
 
 
 class TaggedMessage:
-    """Adapter to terminal_feedback_max.deliver. No delivery database or directory scan."""
+    """Adapter to terminal_feedback_max.deliver_current. No delivery database or directory scan."""
     def __init__(self, storage, config, doc, route):
         self.storage, self.config, self.doc = storage, config, doc
         self.path = path_for(config, 'outbox/' + doc['id'] + '.json')
@@ -136,28 +136,53 @@ class TaggedMessage:
                          post_deadline=instant(doc['created_at']).timestamp() + TTL,
                          attachment_json=canonical(doc.get('attachment')))
 
-    def _tags(self, event_id):
+    def tags(self, event_id):
         if event_id != self.doc['id']:
             raise ValueError('Message identity conflict')
         tags = strict_tags(self.storage, self.path)
         status = tags.get('max_status')
-        if (status not in ('pending', 'post_started', 'confirmed')
+        if status == 'duplicate':
+            owner = tags.get('max_original', '')
+            if (not self.doc.get('report_error_id') or owner == event_id
+                    or not re.fullmatch('[0-9a-f]{64}', owner)):
+                raise MaxRetryLater(120, 'Unsafe duplicate reference')
+        if (status not in ('pending', 'post_started', 'confirmed', 'duplicate')
+                or (status != 'duplicate' and 'max_original' in tags)
                 or tags.get('max_chat') != self.doc['chat_id']
                 or (status == 'confirmed' and not MID.fullmatch(tags.get('max_mid', '')))
                 or (status != 'confirmed' and 'max_mid' in tags)):
             raise MaxRetryLater(120, 'Unsafe delivery tags')
         return tags
 
-    def get(self, event_id):
-        tags = self._tags(event_id)
-        return dict(self.base, delivery_state=tags['max_status'].upper(), message_id=tags.get('max_mid'))
+    def is_duplicate(self, tags):
+        # Keep one durable owner across workers. Never take over a prior sender,
+        # including after an ambiguous POST or expiry of its outbox object.
+        group = self.doc.get('report_error_id')
+        if group is None or tags['max_status'] != 'pending':
+            return False
+        if not isinstance(group, str) or not re.fullmatch('[0-9a-f]{64}', group):
+            raise InvalidMessage('Invalid report error identity')
+        root = self.config['operation_state_path'].rstrip('/')
+        path = f'{root}/max-report-error/{group}.json'
+        event_id = self.doc['id']
+        if self.storage.write_lock_object(path, canonical(event_id), None) is not None:
+            return False
+        stored = self.storage.read_lock_object(path)
+        if not stored:
+            raise MaxRetryLater(15, 'Report notification owner unavailable')
+        owner = json.loads(stored[0])
+        if not isinstance(owner, str) or not re.fullmatch('[0-9a-f]{64}', owner):
+            raise MaxRetryLater(60, 'Invalid report notification owner')
+        if owner == event_id:
+            return False
+        # Only the owner can send. Concurrent deliveries of this duplicate
+        # therefore write the same reference and cannot overwrite a confirmation.
+        update_tags(self.storage, self.path, tags, {'max_status': 'duplicate', 'max_original': owner})
+        return True
 
     def claim_post(self, event_id):
         # Signed restriction survives even an erroneous tag reset during migration.
-        if self.doc.get('get_only'):
-            return False
-        tags = self._tags(event_id)
-        if tags['max_status'] != 'pending' or not 0 <= current_age(self.doc) < TTL:
+        if self.doc.get('get_only') or not 0 <= current_age(self.doc) < TTL:
             return False
         root = self.config['operation_state_path']
         reserve_chat_slot(self.storage, root, self.doc['chat_id'])
@@ -165,14 +190,14 @@ class TaggedMessage:
         # A timeout is not permission to post. Never release or steal this marker.
         if not self.storage.acquire_lock(marker):
             return False
-        tags = self._tags(event_id)
+        tags = self.tags(event_id)
         if tags['max_status'] != 'pending':
             return False
         update_tags(self.storage, self.path, tags, {'max_status': 'post_started'})
         return 0 <= current_age(self.doc) < TTL
 
     def confirmed(self, event_id, message_id):
-        tags = self._tags(event_id)
+        tags = self.tags(event_id)
         if not MID.fullmatch(message_id) or tags.get('max_mid', message_id) != message_id:
             raise ValueError('Conflicting MAX confirmation')
         update_tags(self.storage, self.path, tags, {'max_status': 'confirmed', 'max_mid': message_id})
@@ -199,15 +224,19 @@ def send_one(config, key, *, storage=None, transport_factory=None):
         raise MaxRetryLater(120, 'Bot identity changed')
     route['chat_id'] = doc['chat_id']
     adapter = TaggedMessage(storage, config, doc, route)
-    row = adapter.get(match[1])
-    if row['delivery_state'] == 'CONFIRMED':
-        return 'CONFIRMED'
+    tags = adapter.tags(match[1])
+    state = tags['max_status'].upper()
+    if state in ('CONFIRMED', 'DUPLICATE'):
+        return state
     # ObjectCreate may arrive before the producer has linked the source.
     # The shared stop survives deletion of a short-lived original.
     stop = storage.read_lock_object(guard_path(config, doc['id']))
     if not stop or json.loads(stop[0]) != dict(id=doc['id'], phase='blocked', category=doc['category']):
         raise MaxRetryLater(15, 'Source binding incomplete')
+    row = dict(adapter.base, delivery_state=state, message_id=tags.get('max_mid'))
     frozen_attachment(row)
+    if adapter.is_duplicate(tags):
+        return 'DUPLICATE'
     if transport_factory:
         transport = transport_factory(route)
     else:
@@ -224,7 +253,7 @@ def send_one(config, key, *, storage=None, transport_factory=None):
 
 
 def _deliver(adapter, row, transport):
-    state = deliver(adapter, row, transport)
+    state = deliver_current(adapter, row, transport)
     if state != 'CONFIRMED':
         raise MaxRetryLater(60, 'GET reconciliation required')
     return state

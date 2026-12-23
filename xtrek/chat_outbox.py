@@ -259,6 +259,17 @@ class Stop:
             row.update(production_order_id=order_id, operator_raw=canonical(operator),
                        context_json=canonical(ctx))
             route = _delivery_route(self.settings, self.config, row, client=self.storage.s3)
+            # resolve_order has already verified the parent of a virtual component.
+            # Use the full ID before display escaping. References and attachment
+            # filenames include the individual receipt ID and must not split a group.
+            cause = (stop.get('context') or {}).get('cause_sha256')
+            # Pending stops from older workers can lack the rejection details.
+            if ctx['report_id'].startswith('T-') and (category != 'introduction_rejected' or cause):
+                prefix = (self.config.get('event_key_prefix') or '').strip('/')
+                scope = ['max-report-error-v1', self.bucket, prefix,
+                         ctx['report_id'], route['bot_user_id'], route['chat_id'], category,
+                         stop['facts'], cause]
+                doc['report_error_id'] = hashlib.sha256(canonical(scope).encode()).hexdigest()
             doc.update(document_type=row['stage'], document_id=display_value(ctx['report_id'], 1500),
                        article=display_value(ctx['article'], 80), batch=display_value(ctx['batch'], 80),
                        text=compact_message(row), attachment=make_attachment(row))

@@ -164,7 +164,11 @@ class MaxTerminalTransport:
 
 
 def deliver(ledger, row, transport):
-    current = ledger.get(row['event_id'])
+    return deliver_current(ledger, ledger.get(row['event_id']), transport)
+
+
+def deliver_current(ledger, current, transport):
+    """Use an already loaded snapshot. Only claim_post can authorize sending."""
     if current['delivery_state'] == 'CONFIRMED':
         return 'CONFIRMED'
     if not current['route_json']:
@@ -173,7 +177,7 @@ def deliver(ledger, row, transport):
     if message_id:
         ledger.confirmed(current['event_id'], message_id)
         return 'CONFIRMED'
-    if not ledger.claim_post(current['event_id']):
+    if current['delivery_state'] == 'POST_STARTED' or not ledger.claim_post(current['event_id']):
         return 'GET_RECONCILIATION_REQUIRED'
     try:
         transport.post(current)

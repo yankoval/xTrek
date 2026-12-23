@@ -616,7 +616,7 @@ _RESOURCES_CACHE = {
     'config': None,
 }
 
-from .terminal_feedback import TerminalBusinessError
+from .terminal_feedback import TerminalBusinessError, introduction_rejected
 
 
 class EquipmentReportValidationError(TerminalBusinessError):
@@ -1003,9 +1003,7 @@ def set_ready_check(path: str, api: Optional[HonestSignAPI] = None, nk: Optional
             if not isinstance(target_obj, dict) or 'error' in target_obj:
                 return None
             if target_obj.get('status') == 'CHECKED_NOT_OK':
-                error = TerminalBusinessError('Set component introduction rejected')
-                error.category = 'introduction_rejected'
-                raise error
+                raise introduction_rejected(target_obj, comp_order_id)
             if target_obj.get('status') != 'CHECKED_OK':
                 logger.error(f"Статус ввода в оборот для компонента {comp_order_id}: {target_obj.get('status')} (ожидалось CHECKED_OK)")
                 return None
