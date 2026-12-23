@@ -1,5 +1,4 @@
 import os
-import hashlib
 import logging
 import json
 import re
@@ -78,7 +77,7 @@ from xtrek.suz_api_models import (
 )
 from .operation_state import guarded, OperationConflict, ReconciliationRequired
 from .terminal_feedback import (TerminalBusinessError, TerminalRecorded, WorkflowPending, classify,
-                                source_stage)
+                                cause_context, introduction_rejected, source_stage)
 from .chat_outbox import document as open_document
 from .equipment_progress import applied_checkpoint, report_completed
 
@@ -700,9 +699,7 @@ def logic_update_introduce(full_key):
         raise RuntimeError(f"update_introduce_status failed for {introduceReceipt_id}  result:{result}")
     result = result[0] if isinstance(result, list) and len(result) == 1 else result
     if isinstance(result, dict) and "error" not in result and result.get('status') == 'CHECKED_NOT_OK':
-        failure = TerminalBusinessError('Introduction document rejected')
-        failure.category = 'introduction_rejected'
-        raise failure
+        raise introduction_rejected(result, introduceReceipt_id)
     if isinstance(result, dict) and "error" not in result and result.get('status') == 'CHECKED_OK':
         prod_id = result.get('productionOrderId') or _find_production_order_id_by_suz_order_id(introduceReceipt_id)
         if not prod_id:
@@ -1269,6 +1266,7 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
                 return 'Skipped: legacy input deleted'
         stop = open_document(config, data, key)
         if stop:
+            context_key = 'input_context' if stop.input else 'document_context'
             saved = stop.load()
             if saved:
                 stop.resume(saved)
@@ -1276,7 +1274,6 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
         if terminal_failure is not None:
             if not stop:
                 raise RuntimeError('Stop persistence unavailable')
-            context_key = 'input_context' if stop.input else 'document_context'
             stop.record(terminal_failure, terminal_facts, data.get(context_key))
             raise TerminalRecorded('Document processing requires reconciliation')
     except TerminalRecorded:
@@ -1432,20 +1429,16 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
             category = e.category
         if stop and category and (not stop.input or isinstance(e, chat_intake.InputRejected)):
             facts = getattr(e, 'feedback_facts', None)
-            context = None
+            context = getattr(e, 'feedback_context', None)
             if stop.input:
                 context = stop.input.get('context') or chat_intake.input_context(source, category)
             elif category in ('reconciliation_required', 'aggregation_rejected'):
-                # Different failures can have the same generic operator text.
-                # Never put exception text in the retry envelope or S3.
-                cause = [type(e).__name__, str(e)]
-                context = {'cause_sha256': hashlib.sha256(json.dumps(cause).encode()).hexdigest()}
+                context = cause_context([type(e).__name__, str(e)])
             try:
                 stop.record(category, facts, context)
             except Exception as exc:
                 logging.getLogger(__name__).warning('Outbox publication held id=%s error=%s',
                                                     stop.event_id, type(exc).__name__)
-                context_key = 'input_context' if stop.input else 'document_context'
                 intent = {**data, context_key: context} if context is not None else data
                 return _retry_terminal_persistence(self, intent, category, facts)
             raise TerminalRecorded('Document processing requires reconciliation') from None

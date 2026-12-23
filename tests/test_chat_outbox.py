@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from io import BytesIO
 import json
 from threading import RLock
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from botocore.exceptions import ClientError
 from celery.exceptions import Retry
@@ -939,7 +939,7 @@ def test_direct_and_allowlisted_unit_require_a_published_card(monkeypatch):
 
 
 @pytest.fixture
-def receipts(case, router, monkeypatch):
+def receipt_events(case, router, monkeypatch):
     """One SET receipt and two virtual component receipts for the same report."""
     cfg, storage, _, _ = case
     tasks, task, _ = router
@@ -962,14 +962,21 @@ def receipts(case, router, monkeypatch):
         return docs[path.removeprefix('s3://internal-bucket/')]
     monkeypatch.setattr(chat_outbox, 'resolve_order',
                         lambda *args, **kw: resolve(*args, read_json=read, **kw))
+    events = [dict(bucket=cfg['internal_bucket'], key=k) for k in keys]
+    for key in keys:
+        storage.tags[cfg['internal_bucket'], key] = {'keep': 'value'}
+    return events
+
+
+@pytest.fixture
+def receipts(receipt_events, router, monkeypatch):
+    tasks, task, _ = router
+    parent = receipt_events[0]['key'].split('/')[1].removesuffix('.json')
     business = MagicMock(side_effect=tasks.ReconciliationRequired(
         f'{parent}: ИНН участника не совпадает с Manufacturer_inn'))
     monkeypatch.setattr(tasks, 'logic_update_introduce', business)
     monkeypatch.setattr(tasks, 'logic_utilisationReceipt', business)
-    events = [dict(bucket=cfg['internal_bucket'], key=k) for k in keys]
-    for key in keys:
-        storage.tags[cfg['internal_bucket'], key] = {'keep': 'value'}
-    return task, business, events
+    return task, business, receipt_events
 
 
 def recorded(case, receipts):
@@ -1024,6 +1031,12 @@ def test_uncertain_report_post_does_not_allow_component_fallback(case, receipts)
     with pytest.raises(MaxRetryLater):
         send(first)
     assert send(second) == 'DUPLICATE'
+    # A POST_STARTED retry must only read the message, tags and source guard.
+    with patch.object(storage, 'write_lock_object', side_effect=AssertionError()), \
+            patch.object(storage, 'read_lock_object', wraps=storage.read_lock_object) as read:
+        with pytest.raises(MaxRetryLater):
+            send(first)
+        assert read.call_count == 2
     transport.find.return_value = MID
     assert send(first) == 'CONFIRMED'
     del storage.objects[delivery.path_for(cfg, first)]
@@ -1110,3 +1123,31 @@ def test_set_and_transport_aggregation_are_different_errors(case, receipts, rout
     keys = recorded(case, receipts)
     groups = [json.loads(storage.objects[delivery.path_for(cfg, key)][0])['report_error_id'] for key in keys]
     assert groups[0] != groups[1] == groups[2]
+
+
+@pytest.mark.parametrize('first, second, expected', [
+    ([{'code': 'A'}], [{'code': 'B'}], 'CONFIRMED'),
+    ([{'code': 'A'}, {'code': 'B'}], [{'code': 'B'}, {'code': 'A'}], 'DUPLICATE'),
+    ([], [], 'CONFIRMED'),
+], ids=['different-reasons', 'same-reasons-reordered', 'unknown-reasons'])
+def test_two_gtins_of_one_set(case, receipt_events, router, monkeypatch, first, second, expected):
+    cfg, storage, _, _ = case
+    tasks, task, _ = router
+    monkeypatch.setattr('xtrek.operation_state.get_storage', lambda *a: storage)
+    responses = [dict(status='CHECKED_NOT_OK', errors=first, id='doc-one'),
+                 [dict(status='CHECKED_NOT_OK', errors=second, id='doc-two')]]
+    lookup = MagicMock(side_effect=responses)
+    monkeypatch.setattr(tasks, 'update_introduce_status', lookup)
+    transport = MagicMock()
+    transport.find.side_effect = [None, MID, None, 'mid.other']
+    results = []
+    for event in receipt_events[1:]:
+        assert isinstance(task.apply(args=[event]).result, TerminalRecorded)
+        stop = chat_outbox.document(cfg, event, event['key'])
+        assert stop.load()[0]['category'] == 'introduction_rejected'
+        assert '"errors"' not in storage.objects[stop.message][0]
+        results.append(delivery.send_one(cfg, f'outbox/{stop.event_id}.json', storage=storage,
+                                         transport_factory=lambda _: transport))
+    assert results == ['CONFIRMED', expected]
+    assert transport.post.call_count == results.count('CONFIRMED')
+    assert lookup.call_count == 2

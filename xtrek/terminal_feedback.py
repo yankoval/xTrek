@@ -49,6 +49,26 @@ class TerminalBusinessError(ReconciliationRequired):
     category = 'reconciliation_required'
 
 
+def cause_context(cause):
+    # Persistence retries and S3 receive only the digest, never exception or API text.
+    return {'cause_sha256': hashlib.sha256(json.dumps(cause).encode()).hexdigest()}
+
+
+def introduction_rejected(status, receipt_id):
+    # The direct receipt and the parent SET check can see the same rejection.
+    # Compare the reasons alone, never publish their raw contents. Without a
+    # reason, only observations of the very same document may be combined.
+    errors = status.get('errors')
+    if isinstance(errors, list) and errors and all(errors):
+        cause = ['errors', sorted(json.dumps(e, sort_keys=True) for e in errors)]
+    else:
+        cause = ['receipt', receipt_id]
+    failure = TerminalBusinessError('Introduction document rejected')
+    failure.category = 'introduction_rejected'
+    failure.feedback_context = cause_context(cause)
+    return failure
+
+
 class WorkflowPending(RuntimeError):
     """Unconfirmed progress; continue durable polling without a terminal fence."""
 

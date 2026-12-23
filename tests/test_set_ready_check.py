@@ -130,3 +130,27 @@ def test_set_ready_check_fail_util_not_success(mock_resources):
                 with pytest.raises(TerminalBusinessError) as error:
                     set_ready_check(path)
                 assert error.value.category == "utilisation_rejected"
+
+
+@pytest.mark.parametrize('errors', [[], [{'code': 'A', 'message': 'private details'}]])
+def test_component_rejection_matches_receipt(mock_resources, errors):
+    from xtrek.terminal_feedback import TerminalBusinessError, introduction_rejected
+    api, nk, config = mock_resources
+    path = 'reports/T-parent.json'
+    nk.get_set_by_gtin.return_value = {'result': [{'set_gtins': [{'gtin': '111'}]}]}
+    status = {'status': 'CHECKED_NOT_OK', 'errors': errors}
+    storage = MagicMock()
+    storage.exists.return_value = True
+    storage.read_text.side_effect = [
+        json.dumps({'Gtin': '12345678901234', 'GtinType': 'SET'}),
+        json.dumps({'reportStatus': 'SUCCESS'}),
+        json.dumps({'orderId': 'receipt-1'}),
+        json.dumps([status]),
+    ]
+    with patch('xtrek.utils._ensure_resources', return_value=(path, api, nk, config)), \
+            patch('xtrek.utils.get_storage', return_value=storage):
+        with pytest.raises(TerminalBusinessError) as caught:
+            set_ready_check(path)
+    assert caught.value.category == 'introduction_rejected'
+    assert caught.value.feedback_context == introduction_rejected(status, 'receipt-1').feedback_context
+    assert 'private details' not in str(caught.value.feedback_context)
