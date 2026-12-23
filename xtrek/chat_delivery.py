@@ -141,12 +141,45 @@ class TaggedMessage:
             raise ValueError('Message identity conflict')
         tags = strict_tags(self.storage, self.path)
         status = tags.get('max_status')
-        if (status not in ('pending', 'post_started', 'confirmed')
+        if status == 'duplicate':
+            owner = tags.get('max_original', '')
+            if (not self.doc.get('report_error_id') or owner == event_id
+                    or not re.fullmatch('[0-9a-f]{64}', owner)):
+                raise MaxRetryLater(120, 'Unsafe duplicate reference')
+        if (status not in ('pending', 'post_started', 'confirmed', 'duplicate')
+                or (status != 'duplicate' and 'max_original' in tags)
                 or tags.get('max_chat') != self.doc['chat_id']
                 or (status == 'confirmed' and not MID.fullmatch(tags.get('max_mid', '')))
                 or (status != 'confirmed' and 'max_mid' in tags)):
             raise MaxRetryLater(120, 'Unsafe delivery tags')
         return tags
+
+    def is_duplicate(self):
+        # Keep one durable owner across workers. Never take over a prior sender,
+        # including after an ambiguous POST or expiry of its outbox object.
+        group = self.doc.get('report_error_id')
+        if group is None:
+            return False
+        if not isinstance(group, str) or not re.fullmatch('[0-9a-f]{64}', group):
+            raise InvalidMessage('Invalid report error identity')
+        root = self.config['operation_state_path'].rstrip('/')
+        path = f'{root}/max-report-error/{group}.json'
+        event_id = self.doc['id']
+        if self.storage.write_lock_object(path, canonical(event_id), None) is not None:
+            return False
+        stored = self.storage.read_lock_object(path)
+        if not stored:
+            raise MaxRetryLater(15, 'Report notification owner unavailable')
+        owner = json.loads(stored[0])
+        if not isinstance(owner, str) or not re.fullmatch('[0-9a-f]{64}', owner):
+            raise MaxRetryLater(60, 'Invalid report notification owner')
+        if owner == event_id:
+            return False
+        tags = self._tags(event_id)
+        if tags['max_status'] not in ('pending', 'duplicate') or tags.get('max_original', owner) != owner:
+            raise MaxRetryLater(60, 'Conflicting report notification state')
+        update_tags(self.storage, self.path, tags, {'max_status': 'duplicate', 'max_original': owner})
+        return True
 
     def get(self, event_id):
         tags = self._tags(event_id)
@@ -200,14 +233,16 @@ def send_one(config, key, *, storage=None, transport_factory=None):
     route['chat_id'] = doc['chat_id']
     adapter = TaggedMessage(storage, config, doc, route)
     row = adapter.get(match[1])
-    if row['delivery_state'] == 'CONFIRMED':
-        return 'CONFIRMED'
+    if row['delivery_state'] in ('CONFIRMED', 'DUPLICATE'):
+        return row['delivery_state']
     # ObjectCreate may arrive before the producer has linked the source.
     # The shared stop survives deletion of a short-lived original.
     stop = storage.read_lock_object(guard_path(config, doc['id']))
     if not stop or json.loads(stop[0]) != dict(id=doc['id'], phase='blocked', category=doc['category']):
         raise MaxRetryLater(15, 'Source binding incomplete')
     frozen_attachment(row)
+    if adapter.is_duplicate():
+        return 'DUPLICATE'
     if transport_factory:
         transport = transport_factory(route)
     else:

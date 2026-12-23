@@ -1,4 +1,5 @@
 import os
+import hashlib
 import logging
 import json
 import re
@@ -1275,7 +1276,8 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
         if terminal_failure is not None:
             if not stop:
                 raise RuntimeError('Stop persistence unavailable')
-            stop.record(terminal_failure, terminal_facts, data.get('input_context'))
+            context_key = 'input_context' if stop.input else 'document_context'
+            stop.record(terminal_failure, terminal_facts, data.get(context_key))
             raise TerminalRecorded('Document processing requires reconciliation')
     except TerminalRecorded:
         raise
@@ -1433,12 +1435,18 @@ def process_s3_event(self, data, terminal_failure=None, terminal_facts=None):
             context = None
             if stop.input:
                 context = stop.input.get('context') or chat_intake.input_context(source, category)
+            elif category in ('reconciliation_required', 'aggregation_rejected'):
+                # Different failures can have the same generic operator text.
+                # Never put exception text in the retry envelope or S3.
+                cause = [type(e).__name__, str(e)]
+                context = {'cause_sha256': hashlib.sha256(json.dumps(cause).encode()).hexdigest()}
             try:
                 stop.record(category, facts, context)
             except Exception as exc:
                 logging.getLogger(__name__).warning('Outbox publication held id=%s error=%s',
                                                     stop.event_id, type(exc).__name__)
-                intent = dict(data, input_context=context) if context is not None else data
+                context_key = 'input_context' if stop.input else 'document_context'
+                intent = {**data, context_key: context} if context is not None else data
                 return _retry_terminal_persistence(self, intent, category, facts)
             raise TerminalRecorded('Document processing requires reconciliation') from None
         if category:
