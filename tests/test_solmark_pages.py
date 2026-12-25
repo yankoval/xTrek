@@ -149,3 +149,356 @@ def test_missing_series_keeps_three_lines(tmp_path, job):
     assert prn_util.generate_prn_files("E") == "E"
     xml = ET.parse(tmp_path / "jobs/E.vdf")
     assert xml.findtext(".//Result/Const") == f"NA\n{ORDER}\n2"
+
+
+@pytest.fixture
+def coordinated(tmp_path, job, monkeypatch):
+    from xtrek import operation_state
+
+    cfg = prn_util.load_config('suz_worker_config')
+    cfg.update(operation_state_path=str(tmp_path / 'state'), solmark_operator_filenames=True)
+    store = prn_util.get_storage(None)
+    monkeypatch.setattr(operation_state, 'get_storage', lambda *args: store)
+    checkpoint = tmp_path / 'state/prepare-code-print' / (hashlib.sha256(b'E').hexdigest() + '.json')
+
+    def upload_once(source, target):
+        record = json.loads(checkpoint.read_text())
+        assert record['phase'] == 'held' and record['vdf_name']
+        assert record['version'] == 2 and record['print_pending'] is True
+        assert not Path(target).exists()
+        store.upload(source, target)
+
+    monkeypatch.setattr(store, 'upload_once', upload_once, raising=False)
+    return cfg, store, checkpoint
+
+
+@pytest.mark.parametrize('operator,expected', [
+    ('Горбачева Алина Николаевна', 'GorbaAN'), ('', 'NA'), ('Оператор машины 3', 'OperaMa3')])
+@pytest.mark.parametrize('footer', [0, 1])
+def test_operator_filename(tmp_path, coordinated, job, operator, expected, footer):
+    cfg, store, checkpoint = coordinated
+    (tmp_path / 'orders' / (ORDER + '.json')).write_text(json.dumps({'PasportData': {'operator': operator}}))
+    (tmp_path / 'config/prnsrv.json').write_text(json.dumps({'header': 0, 'footer': footer}))
+    assert prn_util.generate_prn_files('E') == 'E'
+    dest = expected + '_E.vdf'
+    assert job[1] == ['E.csv', dest]
+    assert json.loads(checkpoint.read_text())['vdf_name'] == dest
+    xml = ET.parse(tmp_path / 'jobs' / dest)
+    if footer:
+        assert xml.findtext(".//VariableExpression[Alias='JOB']//Result/Const").splitlines()[0] == expected
+        assert xml.findtext('.//SourcePath') == r'C:\tmp\E.csv'
+    cfg['solmark_operator_filenames'] = False
+    assert prn_util.generate_prn_files('E') == 'E'
+    assert job[1] == ['E.csv', dest]
+
+
+def test_only_published_filename_changes(tmp_path, coordinated, job):
+    cfg, store, checkpoint = coordinated
+    # Separate output and operation roots simulate two independent installations.
+    assert prn_util.generate_prn_files('E')
+    cfg.update(operation_state_path=str(tmp_path / 'legacy-state'),
+               prn_tasks=str(tmp_path / 'legacy'), solmark_operator_filenames=False)
+    store.upload_once = store.upload
+    job[0]['print-status'] = 'not-printed'
+    assert prn_util.generate_prn_files('E')
+    for new, old in [('GorbaAN_E.vdf', 'E.vdf'), ('E.csv', 'E.csv')]:
+        assert (tmp_path / 'jobs' / new).read_bytes() == (tmp_path / 'legacy' / old).read_bytes()
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_reservation_survives_mode_change_before_csv(coordinated, job, monkeypatch, enabled):
+    cfg, store, checkpoint = coordinated
+    cfg['solmark_operator_filenames'] = enabled
+    name = 'GorbaAN_E.vdf' if enabled else 'E.vdf'
+    with monkeypatch.context() as m:
+        def fail(*args):
+            raise OSError('CSV unavailable')
+        m.setattr(store, 'upload_once', fail)
+        assert prn_util.generate_prn_files('E') is None
+    assert json.loads(checkpoint.read_text())['vdf_name'] == name
+    cfg['solmark_operator_filenames'] = not enabled
+    assert prn_util.generate_prn_files('E') == 'E'
+    assert job[1] == ['E.csv', name]
+
+
+@pytest.mark.parametrize('after_vdf', [False, True])
+def test_lost_upload_ack(tmp_path, coordinated, job, monkeypatch, after_vdf):
+    cfg, store, checkpoint = coordinated
+    upload = store.upload_once
+    with monkeypatch.context() as m:
+        def lose_ack(src, dest):
+            upload(src, dest)
+            if dest.endswith('.vdf') == after_vdf:
+                raise OSError('lost acknowledgement')
+        m.setattr(store, 'upload_once', lose_ack)
+        assert prn_util.generate_prn_files('E') is None
+    cfg['solmark_operator_filenames'] = False
+    if after_vdf:
+        assert prn_util.generate_prn_files('E') == 'E'
+        assert json.loads(checkpoint.read_text())['phase'] == 'complete'
+        assert job[1] == ['E.csv', 'GorbaAN_E.vdf']
+    else:
+        with pytest.raises(prn_util.ReconciliationRequired):
+            prn_util.generate_prn_files('E')
+        (tmp_path / 'jobs/E.csv').unlink()
+        with pytest.raises(prn_util.ReconciliationRequired):
+            prn_util.generate_prn_files('E')
+        assert job[1] == ['E.csv']
+
+
+@pytest.mark.parametrize('names', [('E.vdf',), ('E.csv',), ('E.csv', 'E.vdf', 'GorbaAN_E.vdf'),
+                                   ('E.csv', 'E.vdf')])
+def test_conflicting_history(tmp_path, coordinated, job, names):
+    for name in names:
+        (tmp_path / 'jobs' / name).write_bytes(b'conflicting data')
+    with pytest.raises((prn_util.OperationConflict, prn_util.ReconciliationRequired)):
+        prn_util.generate_prn_files('E')
+    assert job[1] == []
+
+    # Removing the evidence (including by lifecycle cleanup) is not reconciliation.
+    cfg, _, checkpoint = coordinated
+    for name in names:
+        (tmp_path / 'jobs' / name).unlink()
+    blocked = checkpoint.read_bytes()
+    assert json.loads(blocked)['phase'] == 'uncertain'
+    for enabled in (False, True):
+        cfg['solmark_operator_filenames'] = enabled
+        with pytest.raises(prn_util.ReconciliationRequired):
+            prn_util.generate_prn_files('E')
+        assert checkpoint.read_bytes() == blocked
+    assert not job[1]
+
+
+def test_pre_upgrade_pair(tmp_path, coordinated, job):
+    cfg, store, checkpoint = coordinated
+    cfg['solmark_operator_filenames'] = False
+    assert prn_util.generate_prn_files('E')
+    record = json.loads(checkpoint.read_text())
+    record['version'] = 1
+    del record['vdf_name']
+    record['phase'] = 'ready'
+    checkpoint.write_text(json.dumps(record))
+    cfg['solmark_operator_filenames'] = True
+    job[0]['print-status'] = 'processing'
+    assert prn_util.generate_prn_files('E')
+    assert job[1] == ['E.csv', 'E.vdf']
+    assert json.loads(checkpoint.read_text())['vdf_name'] == 'E.vdf'
+
+
+def test_no_shared_journal(tmp_path, job):
+    cfg = prn_util.load_config('suz_worker_config')
+    cfg['solmark_operator_filenames'] = True
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    assert not (tmp_path / 'jobs/.locks/E.lock').exists()
+    assert not job[1]
+    cfg['solmark_operator_filenames'] = False
+    with pytest.raises(prn_util.OperationConflict):
+        prn_util.generate_prn_files('E', ignore_duplicate=True)
+    assert not job[1]
+
+
+def test_long_operator_before_publication(tmp_path, coordinated, job):
+    (tmp_path / 'orders' / (ORDER + '.json')).write_text(json.dumps({'PasportData': {'operator': '3' * 300}}))
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    assert not job[1]
+
+
+def test_legacy_attempt_without_evidence(coordinated, job, monkeypatch):
+    cfg, store, checkpoint = coordinated
+    with monkeypatch.context() as m:
+        m.setattr(prn_util, 'load_pages', lambda *_: None)
+        assert prn_util.generate_prn_files('E') is None
+    record = json.loads(checkpoint.read_text())
+    record['version'] = 1
+    del record['vdf_name']
+    checkpoint.write_text(json.dumps(record))
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    assert not job[1]
+
+
+def test_emission_uuid_and_override(tmp_path, coordinated, job):
+    key = '00000000-0000-4000-8000-000000000003'
+    cfg, store, checkpoint = coordinated
+    store.upload_once = store.upload
+    (tmp_path / 'codes/E.json').rename(tmp_path / 'codes' / (key + '.json'))
+    assert prn_util.generate_prn_files(key) == key
+    with pytest.raises(prn_util.OperationConflict):
+        prn_util.generate_prn_files(key, ignore_duplicate=True)
+    assert job[1] == [key + '.csv', 'GorbaAN_' + key + '.vdf']
+    assert ET.parse(tmp_path / 'jobs' / job[1][-1]).findtext('.//SourcePath') == 'C:\\tmp\\' + key + '.csv'
+
+
+def test_rejected_override_does_not_claim_operation(coordinated, job):
+    cfg, store, checkpoint = coordinated
+    with pytest.raises(prn_util.OperationConflict):
+        prn_util.generate_prn_files('E', ignore_duplicate=True)
+    assert not checkpoint.exists()
+    assert prn_util.generate_prn_files('E') == 'E'
+    assert job[1] == ['E.csv', 'GorbaAN_E.vdf']
+
+
+@pytest.mark.parametrize('expired', [True, False])
+@pytest.mark.parametrize('footer', [0, 1])
+def test_unconfirmed_vdf_after_rollback(tmp_path, coordinated, job, monkeypatch, expired, footer):
+    cfg, store, checkpoint = coordinated
+    (tmp_path / 'config/prnsrv.json').write_text(json.dumps({'header': 0, 'footer': footer}))
+    upload = store.upload_once
+
+    def lose_ack(source, target):
+        upload(source, target)
+        if target.endswith('.vdf'):
+            raise OSError('timed out after VDF')
+
+    with monkeypatch.context() as m:
+        m.setattr(store, 'upload_once', lose_ack)
+        assert prn_util.generate_prn_files('E') is None
+    record = json.loads(checkpoint.read_text())
+    # Older workers reject any version other than 1 before looking at the phase.
+    assert record['version'] == 2 and record['phase'] == 'ready'
+    assert record['print_pending'] is True
+    assert job[0]['print-status'] == 'processing'
+    cfg['solmark_operator_filenames'] = False
+    xml = ET.parse(tmp_path / 'jobs/GorbaAN_E.vdf')
+    assert xml.findtext('.//SourcePath') == r'C:\tmp\E.csv'
+    if expired:
+        for name in job[1]:
+            (tmp_path / 'jobs' / name).unlink()
+        job[0]['print-status'] = 'not-printed'
+        for _ in range(2):
+            with pytest.raises(prn_util.ReconciliationRequired):
+                prn_util.generate_prn_files('E')
+            assert json.loads(checkpoint.read_text())['version'] == 2
+    else:
+        assert prn_util.generate_prn_files('E') == 'E'
+        record = json.loads(checkpoint.read_text())
+        assert record['version'] == 1 and record['phase'] == 'complete'
+    assert job[1] == ['E.csv', 'GorbaAN_E.vdf']
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_storage_budget(coordinated, monkeypatch, enabled):
+    cfg, store, checkpoint = coordinated
+    cfg['solmark_operator_filenames'] = enabled
+    heads, writes = [], []
+    exists = store.exists
+    write = store.write_lock_object
+
+    def head(path):
+        heads.append(Path(path).name)
+        return exists(path)
+
+    def put(path, text, etag):
+        writes.append(json.loads(text)['phase'])
+        return write(path, text, etag)
+
+    monkeypatch.setattr(store, 'exists', head)
+    monkeypatch.setattr(store, 'write_lock_object', put)
+    assert prn_util.generate_prn_files('E')
+    assert sorted(heads) == sorted(['prnsrv.json', 'E.vdf', 'GorbaAN_E.vdf', 'E.csv', 'mapping-empty.json'])
+    assert writes == ['held', 'held', 'complete']
+    heads.clear()
+    writes.clear()
+    assert prn_util.generate_prn_files('E')
+    assert not heads and not writes
+
+
+@pytest.mark.parametrize('missing', ['codes/E.json', 'config/templates/32x32_20x20.VDF',
+                                    'config/templates/amica.json'])
+def test_missing_required_download(tmp_path, coordinated, job, monkeypatch, missing):
+    cfg, store, checkpoint = coordinated
+    download = store.download
+    def disappear(source, target):
+        if Path(source) == tmp_path / missing:
+            Path(source).unlink()
+        return download(source, target)
+    monkeypatch.setattr(store, 'download', disappear)
+    assert prn_util.generate_prn_files('E') is None
+    assert not (tmp_path / missing).exists()
+    assert not job[1] and job[0]['print-status'] == 'not-printed'
+
+
+def test_legacy_lock_keeps_conflict_after_cleanup(tmp_path, job):
+    orphan = tmp_path / 'jobs/E.vdf'
+    orphan.write_bytes(b'previous')
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    orphan.unlink()
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    assert not (tmp_path / 'jobs/.locks/E.lock').exists()
+    assert not job[1]
+
+
+def test_conflict_does_not_add_writes_on_retry(tmp_path, coordinated, monkeypatch, job):
+    cfg, store, checkpoint = coordinated
+    orphan = tmp_path / 'jobs/E.vdf'
+    orphan.write_bytes(b'previous')
+    phases = []
+    write = store.write_lock_object
+
+    def observe(path, text, etag):
+        phases.append(json.loads(text)['phase'])
+        return write(path, text, etag)
+
+    monkeypatch.setattr(store, 'write_lock_object', observe)
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    orphan.unlink()
+    monkeypatch.setattr(store, 'exists', lambda *_: pytest.fail('unexpected HEAD'))
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    assert phases == ['held', 'uncertain']
+    assert not job[1]
+
+
+def test_temporary_history_read_failure_is_not_a_conflict(coordinated, monkeypatch, job):
+    _, store, checkpoint = coordinated
+    exists = store.exists
+
+    def timeout(path):
+        if path.endswith('/E.vdf'):
+            raise TimeoutError('temporary HEAD failure')
+        return exists(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(store, 'exists', timeout)
+        assert prn_util.generate_prn_files('E') is None
+    assert json.loads(checkpoint.read_text())['phase'] == 'ready'
+    assert not job[1]
+    assert prn_util.generate_prn_files('E') == 'E'
+    assert job[1] == ['E.csv', 'GorbaAN_E.vdf']
+
+
+def test_existing_pair_survives_template_timeout_and_cleanup(tmp_path, coordinated, job, monkeypatch):
+    cfg, store, checkpoint = coordinated
+    tags, uploads = job
+    # Simulate an old delivery made before shared operation tracking.
+    with monkeypatch.context() as m:
+        m.delitem(cfg, 'operation_state_path')
+        m.setitem(cfg, 'solmark_operator_filenames', False)
+        assert prn_util.generate_prn_files('E') == 'E'
+    assert uploads == ['E.csv', 'E.vdf'] and not checkpoint.exists()
+    tags['print-status'] = 'not-printed'
+    download = store.download
+    observed = []
+
+    def timeout(source, target):
+        if source.endswith('32x32_20x20.VDF'):
+            observed.append(json.loads(checkpoint.read_text()))
+            raise TimeoutError('template unavailable')
+        return download(source, target)
+
+    with monkeypatch.context() as m:
+        m.setattr(store, 'download', timeout)
+        assert prn_util.generate_prn_files('E') is None
+    assert len(observed) == 1
+    for name in uploads:
+        (tmp_path / 'jobs' / name).unlink()
+    with pytest.raises(prn_util.ReconciliationRequired):
+        prn_util.generate_prn_files('E')
+    assert uploads == ['E.csv', 'E.vdf']
+    assert observed[0]['vdf_name'] == 'E.vdf' and observed[0]['print_pending'] is True
+    assert json.loads(checkpoint.read_text())['phase'] == 'uncertain'

@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import logging
 import argparse
@@ -6,10 +7,16 @@ import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
 
+from botocore.exceptions import ClientError
+
 from .storage import get_storage
 from .prnsrv_generator_runtime.job_pages import FOOTER, HEADER
 from .solmark_pages import load_pages, prepare_pages, validate_output
-from .operation_state import guarded, OperationBusy, OperationConflict, ReconciliationRequired
+from .print_filename import short_operator
+from .operation_state import (
+    OperationBusy, OperationConflict, PrintHistoryConflict, ReconciliationRequired,
+    current_operation, guarded,
+)
 from .config_loader import load_config
 from .create_emission_task_sample import _find_production_order_id_by_suz_order_id
 import amica.amica_generator as amica_generator
@@ -60,14 +67,69 @@ def convert_json_to_raw_csv(input_path, output_path=None):
         logger.error(f"Ошибка при конвертации JSON в CSV: {e}")
         return None
 
-def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ignore_duplicate: bool = False):
+
+def _print_destination(config, storage, key, order, print_status, guard):
+    """Resolve both supported keys under the emission lock, before publishing CSV."""
+    root = config['prn_tasks'].rstrip('/')
+    enabled = config.get('solmark_operator_filenames', False)
+    if not isinstance(enabled, bool):
+        raise ValueError('solmark_operator_filenames must be a boolean')
+    if (enabled or config.get('operation_state_path')) and not guard:
+        raise ReconciliationRequired('Operator filenames require operation_state_path')
+    if guard and (guard.operation != 'prepare-code-print' or guard.business_key != key):
+        raise OperationConflict('Wrong print operation owner')
+    operator = short_operator((order.get('PasportData') or {}).get('operator'))
+    legacy = f'{key}.vdf'
+    named = f'{operator}_{legacy}'
+    saved = guard.value.get('vdf_name') if guard else None
+    if saved is not None and saved not in (legacy, named):
+        raise OperationConflict(f'Unexpected saved VDF name for {key}')
+    csv = f'{root}/{key}.csv'
+    # Under the immutable-passport contract there are only two possible keys.
+    candidates = [legacy]
+    if len(named) <= 255:
+        candidates.append(named)
+    existing = [name for name in candidates if storage.exists(f'{root}/{name}')]
+    if len(existing) > 1 or bool(existing) != storage.exists(csv):
+        raise PrintHistoryConflict(f'Incomplete or conflicting print pair for {key}')
+    if existing and saved and saved != existing[0]:
+        raise OperationConflict(f'Published VDF differs from reservation for {key}')
+    uncertain = guard and ('vdf_name' not in guard.value or guard.value.get('print_pending'))
+    if not existing and (uncertain or (print_status == 'processing' and not saved)):
+        raise PrintHistoryConflict(f'Cannot establish previous print destination for {key}')
+    name = saved or (named if enabled else legacy)
+    if existing:
+        name = existing[0]
+    # Allow space for a nested RIP file with the same stem on Windows.
+    stem = name[:-4]
+    if len(fr'C:\tmp\{stem}\{stem}.vdfpr') >= 260:
+        raise ReconciliationRequired(f'Print path too long for {key}')
+    return csv, f'{root}/{name}', bool(existing)
+
+
+def _verify_pair(storage, files):
+    for local, remote in files:
+        check = local.with_suffix(local.suffix + '.existing')
+        storage.download(remote, str(check))
+        with local.open('rb') as left, check.open('rb') as right:
+            while True:
+                chunk = left.read(65536)
+                if chunk != right.read(65536):
+                    raise OperationConflict(f'Existing print file differs: {remote}')
+                if not chunk:
+                    break
+
+
+def _generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ignore_duplicate: bool = False):
     """
     Основная процедура создания файлов задания на печать.
     key: имя файла эмиссии без расширения .json
+    ignore_duplicate=False входит в контрольную сумму ранее созданных операций.
+    Удаление параметра нарушит совместимость с журналом. Публичная функция
+    отклоняет True до захвата операции.
     """
     lock_path = None
-    lock_acquired = False
-    processing = False
+    local_lock = False
     try:
         config = load_config('suz_worker_config')
         s3_config = config.get('s3_config')
@@ -88,38 +150,29 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
 
         # Пути к файлам в S3
         json_s3_path = f"{kodes_path.rstrip('/')}/{key}.json"
-        lock_path = f"{prn_tasks_path.rstrip('/')}/.locks/{key}.lock"
-        lock_content = json.dumps({
-            "key": key,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }, ensure_ascii=False)
-
         coordinated = bool(config.get('operation_state_path'))
-        lock_acquired = True if coordinated else storage_tasks.acquire_lock(lock_path, lock_content)
-        if not lock_acquired:
-            logger.info(f"[*] Задание печати {key} уже заблокировано другим обработчиком. Пропуск.")
-            return None
-
-        def finish(value):
-            try:
-                if not coordinated:
-                    storage_tasks.release_lock(lock_path)
-            except Exception as release_err:
-                logger.warning(f"[!] Не удалось снять lock печати {lock_path}: {release_err}")
-            return value
+        guard = current_operation() if coordinated else None
+        if not coordinated:
+            lock_path = f"{prn_tasks_path.rstrip('/')}/.locks/{key}.lock"
+            lock_content = json.dumps({"key": key, "created_at": datetime.now(timezone.utc).isoformat()})
+            local_lock = storage_tasks.acquire_lock(lock_path, lock_content)
+            if not local_lock:
+                return None
 
         # 0. Проверка тегов управления печатью
         tags = storage_kodes.get_tags(json_s3_path)
         print_status = tags.get('print-status')
         production_order_id = tags.get('productionOrderId')
 
+        if print_status == 'print-conflict':
+            raise ReconciliationRequired(f'Print history requires review for {key}')
         if print_status == 'processing' and not coordinated:
             logger.info(f"[*] Файл {key} уже в обработке (print-status:processing). Пропуск.")
-            return finish(None)
+            return None
 
-        if not ignore_duplicate and print_status not in ({None, 'not-printed', 'processing'} if coordinated else {'not-printed'}):
+        if print_status not in ({None, 'not-printed', 'processing'} if coordinated else {'not-printed'}):
             logger.error(f"Попытка повторной печати. Задание {key} проигнорировано.")
-            return finish(key)
+            return key
 
         if not production_order_id:
             production_order_id = _find_production_order_id_by_suz_order_id(key)
@@ -133,19 +186,24 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             if not filename.lower().endswith('.json'):
                 filename += ".json"
             prod_path = f"{prod_orders_path.rstrip('/')}/{filename}"
-            if storage_prod.exists(prod_path):
+            try:
                 prod_data = json.loads(storage_prod.read_text(prod_path))
-                if not ignore_duplicate and str(prod_data.get('virtual')).lower() == 'true':
-                    logger.info("Виртуальный заказ пропущен: %s", production_order_id)
-                    return finish(key)
-            else:
+            except (FileNotFoundError, ClientError) as exc:
+                if isinstance(exc, ClientError) and exc.response['Error']['Code'] not in ('404', 'NoSuchKey'):
+                    raise
                 logger.warning("Файл производственного заказа не найден: %s", prod_path)
+            if str(prod_data.get('virtual')).lower() == 'true':
+                logger.info("Виртуальный заказ пропущен: %s", production_order_id)
+                return key
+
+        dest_csv_s3, dest_vdf_s3, existing = _print_destination(
+            config, storage_tasks, key, prod_data, print_status, guard)
+        vdf_name = Path(dest_vdf_s3).name
+        if existing and guard and not guard.value.get('print_pending'):
+            # Cleanup after a failed template read must not turn a known pair into a new job.
+            guard.update('held', vdf_name=vdf_name, print_pending=True)
 
         pages = load_pages(storage_templates, prn_templates_path)
-        # Устанавливаем статус processing
-        logger.info(f"[*] Установка статуса print-status:processing для {key}")
-        storage_kodes.set_tags(json_s3_path, {'print-status': 'processing'})
-        processing = True
 
         vdf_template_s3_path = f"{prn_templates_path.rstrip('/')}/{vdf_template_name}"
         amica_json_s3_path = f"{prn_templates_path.rstrip('/')}/amica.json"
@@ -158,9 +216,6 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             # 1. Скачиваем исходный JSON
             logger.info(f"[*] Скачивание {json_s3_path}...")
             local_json = temp_path / f"{key}.json"
-            if not storage_kodes.exists(json_s3_path):
-                logger.error(f"[!] Файл {json_s3_path} не найден в S3")
-                raise FileNotFoundError("Не найден обязательный входной файл")
             storage_kodes.download(json_s3_path, str(local_json))
 
             # 2. Скачиваем шаблоны и конфиги
@@ -169,15 +224,9 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             local_mapping = temp_path / "mapping.json"
 
             logger.info(f"[*] Скачивание шаблона {vdf_template_s3_path}...")
-            if not storage_templates.exists(vdf_template_s3_path):
-                logger.error(f"[!] Шаблон {vdf_template_s3_path} не найден")
-                raise FileNotFoundError("Не найден обязательный входной файл")
             storage_templates.download(vdf_template_s3_path, str(local_template))
 
             logger.info(f"[*] Скачивание конфигурации {amica_json_s3_path}...")
-            if not storage_templates.exists(amica_json_s3_path):
-                logger.error(f"[!] Файл конфигурации {amica_json_s3_path} не найден")
-                raise FileNotFoundError("Не найден обязательный входной файл")
             storage_templates.download(amica_json_s3_path, str(local_amica_json))
 
             logger.info(f"[*] Скачивание маппинга {mapping_json_s3_path}...")
@@ -195,11 +244,8 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             if not convert_json_to_raw_csv(str(local_json), str(local_csv)):
                 raise ValueError("Не удалось сформировать CSV")
 
-            options = {}
             if pages.footer or pages.header:
                 prepare_pages(local_template, local_csv, pages, production_order_id, prod_data)
-                # A stable printer path also keeps immutable VDF retries byte-identical.
-                options["csv_source_path"] = "C:\\tmp\\" + local_csv.name
 
             # 4. Генерация VDF
             logger.info("[*] Генерация VDF файла...")
@@ -210,7 +256,7 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
                 static_json_path=str(local_amica_json),
                 mapping_json_path=str(local_mapping),
                 output_vdf_path=str(local_vdf),
-                **options,
+                csv_source_path="C:\\tmp\\" + local_csv.name,
             )
 
             if not local_vdf.is_file():
@@ -218,67 +264,80 @@ def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ign
             if pages.footer or pages.header:
                 validate_output(local_vdf, local_csv, pages)
 
-            # 5. Загружаем CSV и VDF в целевой бакет
-            dest_csv_s3 = f"{prn_tasks_path.rstrip('/')}/{key}.csv"
-            dest_vdf_s3 = f"{prn_tasks_path.rstrip('/')}/{local_vdf.name}"
-
-            logger.info(f"[*] Загрузка CSV в {dest_csv_s3}...")
-            if coordinated:
-                storage_tasks.upload_once(str(local_csv), dest_csv_s3)
+            if existing:
+                _verify_pair(storage_tasks, ((local_csv, dest_csv_s3), (local_vdf, dest_vdf_s3)))
             else:
-                storage_tasks.upload(str(local_csv), dest_csv_s3)
-
-            logger.info(f"[*] Загрузка VDF в {dest_vdf_s3}...")
-            if coordinated:
-                storage_tasks.upload_once(str(local_vdf), dest_vdf_s3)
-            else:
-                storage_tasks.upload(str(local_vdf), dest_vdf_s3)
+                if guard:
+                    guard.update('held', vdf_name=vdf_name, print_pending=True)
+                upload = storage_tasks.upload_once if coordinated else storage_tasks.upload
+                storage_kodes.set_tags(json_s3_path, {'print-status': 'processing'})
+                try:
+                    upload(str(local_csv), dest_csv_s3)
+                except (OperationBusy, OperationConflict, ReconciliationRequired):
+                    raise
+                except Exception:
+                    # Only a failed CSV upload can be safe to retry. A partial pair still blocks it.
+                    if guard:
+                        guard.update('held', vdf_name=guard.value['vdf_name'], print_pending=False)
+                    storage_kodes.set_tags(json_s3_path, {'print-status': 'not-printed'})
+                    raise
+                # Never clear processing after a possibly successful VDF upload.
+                upload(str(local_vdf), dest_vdf_s3)
 
             # 6. Устанавливаем статус printed
             logger.info(f"[*] Установка статуса print-status:printed для {key}")
             storage_kodes.set_tags(json_s3_path, {'print-status': 'printed'})
 
             logger.info(f"[+++] Процедура успешно завершена для {key}")
-            return finish(key)
+            return key
 
-    except Exception as e:
-        # В случае ошибки сбрасываем статус в not-printed, чтобы можно было попробовать снова
-        if isinstance(e, (OperationBusy, OperationConflict, ReconciliationRequired)):
-            raise
-        if processing:
-            try:
-                storage_kodes.set_tags(json_s3_path, {'print-status': 'not-printed'})
-            except Exception:
-                logger.exception('Не удалось вернуть задание в состояние not-printed')
-        if lock_acquired and lock_path:
-            try:
-                if not coordinated:
-                    storage_tasks.release_lock(lock_path)
-            except:
-                pass
-        logger.error(f"[!] Ошибка в generate_prn_files: {e}")
-        import traceback
-        logger.error(traceback.format_exc())
+    except (PrintHistoryConflict, OperationConflict):
+        if local_lock:
+            # Legacy mode has no operation journal. Keep the hold on the source.
+            storage_kodes.set_tags(json_s3_path, {'print-status': 'print-conflict'})
+        raise
+    except (OperationBusy, ReconciliationRequired):
+        raise
+    except Exception:
+        logger.exception('Ошибка подготовки задания печати %s', key)
         return None
+    finally:
+        if local_lock:
+            try:
+                storage_tasks.release_lock(lock_path)
+            except Exception:
+                logger.exception('Не удалось снять блокировку печати %s', lock_path)
 
 
-generate_prn_files = guarded('prepare-code-print',
+_prepare_print = guarded('prepare-code-print',
     input_path=lambda config, key: config['kodes'].rstrip('/') + '/' + key + '.json',
-    config_loader=lambda name: load_config(name))(generate_prn_files)
+    config_loader=lambda name: load_config(name))(_generate_prn_files)
+
+
+def generate_prn_files(key: str, vdf_template_name: str = "32x32_20x20.VDF", ignore_duplicate: bool = False):
+    # Reject before claiming an operation. Keep False in the historical input fingerprint.
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', key):
+        raise OperationConflict('Invalid emission ID')
+    if ignore_duplicate:
+        raise OperationConflict('Повторная печать через --ignore-duplicate запрещена')
+    return _prepare_print(key, vdf_template_name)
+
 
 def main():
     parser = argparse.ArgumentParser(description="Генерация файлов задания на печать (PRN) на основе кодов эмиссии")
     parser.add_argument("key", help="Ключ объекта эмиссии (имя файла без .json)")
     parser.add_argument("--template", default="32x32_20x20.VDF", help="Имя файла шаблона VDF")
     parser.add_argument("--config", help="Путь к файлу конфигурации suz_worker_config")
-    parser.add_argument("--ignore-duplicate", action="store_true", help="Игнорировать проверку на повторную печать")
+    parser.add_argument("--ignore-duplicate", action="store_true", help="Устаревший параметр, повторная печать запрещена")
 
     args = parser.parse_args()
 
+    if args.ignore_duplicate:
+        parser.error('Повторная печать через --ignore-duplicate запрещена')
     if args.config:
         os.environ['suz_worker_config'] = args.config
 
-    result = generate_prn_files(args.key, args.template, ignore_duplicate=args.ignore_duplicate)
+    result = generate_prn_files(args.key, args.template)
     if result:
         print(f"Success: {result}")
     else:
