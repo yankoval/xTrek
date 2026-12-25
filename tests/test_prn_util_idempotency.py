@@ -29,7 +29,7 @@ class FakeStorage:
         return path
 
     def exists(self, path):
-        return True
+        return not path.startswith("s3://print/solmarkTasks/")
 
     def read_text(self, path):
         assert path == "s3://print/config/prnsrv.json"

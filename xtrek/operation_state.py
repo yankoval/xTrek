@@ -37,6 +37,10 @@ class ReconciliationRequired(RuntimeError):
     pass
 
 
+class PrintHistoryConflict(ReconciliationRequired):
+    """Evidence of an incomplete or ambiguous print delivery."""
+
+
 def fingerprint(text):
     # Ignore JSON indentation/key order, preserve business values and code bytes.
     value = json.loads(text)
@@ -113,7 +117,9 @@ class OperationState:
         if previous:
             correction = (corrected_input and self.operation == 'normalize-task'
                           and previous.get('phase') == 'ready' and previous.get('invalid_gtin') is True)
-            if (previous.get('version') != 1 or previous.get('operation') != self.operation
+            print_v2 = (self.operation == 'prepare-code-print' and previous.get('version') == 2
+                        and bool(previous.get('vdf_name')))
+            if ((previous.get('version') != 1 and not print_v2) or previous.get('operation') != self.operation
                     or previous.get('business_key') != self.business_key
                     or (previous.get('input_hash') != self.input_hash and not correction)):
                 raise OperationConflict('Operation identity/input conflict: ' + self.path)
@@ -167,6 +173,14 @@ class OperationState:
             for name in ('http_attempt', 'document_attempt_count', 'last_error', 'next_retry_at'):
                 if name in previous:
                     self.value[name] = previous[name]
+        if self.operation == 'prepare-code-print':
+            # Missing: legacy attempt, needs evidence. Null: no publication attempted yet.
+            if not previous:
+                self.value['vdf_name'] = None
+            elif 'vdf_name' in previous:
+                self.value['vdf_name'] = previous['vdf_name']
+                self.value['version'] = previous['version']
+                self.value['print_pending'] = previous.get('print_pending', bool(previous['vdf_name']))
         if self.retry_mode:
             self.value['retry_mode'] = self.retry_mode
         self.etag = self._persist(self.value, etag)
@@ -175,12 +189,29 @@ class OperationState:
         logger.info('[OPERATION] claimed operation=%s key=%s owner=%s',
                     self.operation, self.business_key, self.owner_id)
 
+    def _print_checkpoint(self, phase, metadata):
+        """Keep the reserved name immutable and block v1 workers until completion."""
+        value = self.value.copy()
+        if 'vdf_name' in metadata:
+            name = metadata.pop('vdf_name')
+            if (not name or phase != 'held' or value['phase'] != 'held'
+                    or value.get('vdf_name') not in (None, name)):
+                raise OperationConflict('Cannot change a reserved print filename')
+            value.update(vdf_name=name, print_pending=metadata.pop('print_pending', True))
+        if value.get('vdf_name'):
+            value['version'] = 1 if phase == 'complete' else 2
+            if phase == 'complete':
+                value.pop('print_pending', None)
+        return value
+
     def update(self, phase, result=None, **metadata):
         if not self.value or self.value.get('owner_id') != self.owner_id or self.cached:
             raise OperationBusy('Operation ownership changed: ' + self.path)
+        value = (self._print_checkpoint(phase, metadata) if self.operation == 'prepare-code-print'
+                 else self.value.copy())
         if set(metadata) - {'http_attempt', 'document_attempt_count', 'last_error', 'next_retry_at'}:
             raise ValueError('Unsupported operation checkpoint metadata')
-        value = dict(self.value, phase=phase, updated_at=time.time(), **metadata)
+        value.update(phase=phase, updated_at=time.time(), **metadata)
         if result is not None or phase == 'complete':
             value['result'] = encode_result(result)
         # The prior ETag proves ownership. IfMatch rejects any newer owner;
@@ -208,6 +239,11 @@ class OperationState:
             self.update('ready')
 
     def failed(self, error):
+        if (self.operation == 'prepare-code-print' and self.value['phase'] == 'held'
+                and isinstance(error, (PrintHistoryConflict, OperationConflict))):
+            # Replace the normal release to ready. Losing the files must not clear the hold.
+            self.update('uncertain', last_error=type(error).__name__)
+            return
         from .suz_rejection import SuzUtilisationRejected
         if isinstance(error, SuzUtilisationRejected):
             if self.value and self.value['phase'] in {'held', 'external'}:
